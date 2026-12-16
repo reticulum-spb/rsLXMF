@@ -21,7 +21,7 @@ pub struct DeliveryIdentity {
     identity: Identity,
     destination: Destination,
     display_name: Option<String>,
-    stamp_cost: Option<u8>,
+    stamp_cost: Option<f64>,
 }
 
 #[derive(Debug, Error)]
@@ -42,7 +42,7 @@ impl DeliveryIdentity {
     pub fn new(
         identity: Identity,
         display_name: Option<String>,
-        stamp_cost: Option<u8>,
+        stamp_cost: Option<f64>,
     ) -> Result<Self, ApplicationError> {
         let destination = Destination::new(
             Some(&identity),
@@ -78,7 +78,7 @@ impl DeliveryIdentity {
         self.display_name = display_name;
     }
 
-    pub fn stamp_cost(&self) -> Option<u8> {
+    pub fn stamp_cost(&self) -> Option<f64> {
         self.stamp_cost
     }
 
@@ -132,14 +132,14 @@ mod tests {
     #[test]
     fn delivery_identity_builds_announce_and_signed_message() {
         let mut local =
-            DeliveryIdentity::new(Identity::new(), Some("Example".into()), Some(8)).unwrap();
+            DeliveryIdentity::new(Identity::new(), Some("Example".into()), Some(8.0)).unwrap();
         let (name, cost) = parse_announce_app_data(&local.announce_app_data()).unwrap();
         assert_eq!(name.as_deref(), Some("Example"));
-        assert_eq!(cost, Some(8));
+        assert_eq!(cost, Some(8.0));
         local.set_display_name(Some("Renamed".into()));
         let (name, cost) = parse_announce_app_data(&local.announce_app_data()).unwrap();
         assert_eq!(name.as_deref(), Some("Renamed"));
-        assert_eq!(cost, Some(8));
+        assert_eq!(cost, Some(8.0));
         assert!(!local.announce_packet(1_700_000_000.0).unwrap().is_empty());
 
         let message = local

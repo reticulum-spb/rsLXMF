@@ -24,8 +24,8 @@ pub struct PropagationNodeConfig {
     pub max_message_age: u64,
     /// Messages below this effective stamp value are rejected. Python derives
     /// this from `propagation_stamp_cost - propagation_stamp_cost_flexibility`.
-    pub min_stamp_cost: u8,
-    pub peering_cost: u8,
+    pub min_stamp_cost: f64,
+    pub peering_cost: f64,
     pub max_message_size: usize,
 }
 
@@ -35,7 +35,7 @@ impl Default for PropagationNodeConfig {
             max_storage: PROPAGATION_LIMIT * 1024 * 1024,
             max_message_age: MESSAGE_EXPIRY,
             // Disabled by default; set to PROPAGATION_COST for production.
-            min_stamp_cost: 0,
+            min_stamp_cost: 0.0,
             peering_cost: PEERING_COST,
             max_message_size: DELIVERY_LIMIT * 1024,
         }
@@ -179,8 +179,10 @@ pub struct PropagationNode {
     sync_sessions: HashMap<[u8; 16], SyncSession>,
     pub dest_hash: [u8; 16],
     storage_path: Option<PathBuf>,
-    /// Per-peer last offer time, for rate-limiting.
-    last_offer_times: HashMap<[u8; 16], f64>,
+    /// Accepted offers authorize one multi-entry Resource on this Link.
+    validated_links: HashMap<[u8; 16], ([u8; 16], std::time::Instant)>,
+    /// Failed stamp validation temporarily throttles the sending PN.
+    invalid_stamp_times: HashMap<[u8; 16], f64>,
 }
 
 impl PropagationNode {
@@ -196,7 +198,8 @@ impl PropagationNode {
             sync_sessions: HashMap::new(),
             dest_hash,
             storage_path: None,
-            last_offer_times: HashMap::new(),
+            invalid_stamp_times: HashMap::new(),
+            validated_links: HashMap::new(),
         }
     }
 
@@ -215,7 +218,8 @@ impl PropagationNode {
             sync_sessions: HashMap::new(),
             dest_hash,
             storage_path: None,
-            last_offer_times: HashMap::new(),
+            invalid_stamp_times: HashMap::new(),
+            validated_links: HashMap::new(),
         }
     }
 
@@ -236,15 +240,16 @@ impl PropagationNode {
             sync_sessions: HashMap::new(),
             dest_hash,
             storage_path: None,
-            last_offer_times: HashMap::new(),
+            invalid_stamp_times: HashMap::new(),
+            validated_links: HashMap::new(),
         }
     }
 
-    pub fn min_stamp_cost(&self) -> u8 {
+    pub fn min_stamp_cost(&self) -> f64 {
         self.config.min_stamp_cost
     }
 
-    pub fn set_min_stamp_cost(&mut self, cost: u8) {
+    pub fn set_min_stamp_cost(&mut self, cost: f64) {
         self.config.min_stamp_cost = cost;
     }
 
@@ -276,7 +281,8 @@ impl PropagationNode {
             sync_sessions: HashMap::new(),
             dest_hash,
             storage_path: Some(storage_path),
-            last_offer_times: HashMap::new(),
+            invalid_stamp_times: HashMap::new(),
+            validated_links: HashMap::new(),
         };
         node.load_from_disk()?;
         Ok(node)
@@ -319,24 +325,20 @@ impl PropagationNode {
             return false;
         }
 
-        // Compute stamp value via HKDF workblock over full_hash(packed) using
-        // PN expand rounds. Matches Python LXStamper.validate_pn_stamp().
-        let sv = if let Some(ref stamp) = message.stamp {
-            let transient_id_full = rns_crypto::sha::full_hash(&packed);
-            let workblock = crate::stamper::stamp_workblock(
-                &transient_id_full,
-                crate::constants::STAMP_WORKBLOCK_EXPAND_ROUNDS_PN,
-            );
-            if let Ok(stamp) = <&[u8; 32]>::try_from(stamp.as_slice()) {
-                crate::stamper::stamp_value(&workblock, stamp) as u8
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        let sv = message
+            .stamp
+            .as_deref()
+            .and_then(|stamp| {
+                crate::stamper::validated_value(
+                    &rns_crypto::sha::full_hash(&packed),
+                    stamp,
+                    self.config.min_stamp_cost,
+                    STAMP_WORKBLOCK_EXPAND_ROUNDS_PN_LEGACY,
+                )
+            })
+            .unwrap_or(0.0);
 
-        if self.config.min_stamp_cost > 0 && sv < self.config.min_stamp_cost {
+        if self.config.min_stamp_cost > 0.0 && sv < self.config.min_stamp_cost {
             return false;
         }
 
@@ -349,7 +351,7 @@ impl PropagationNode {
             hash,
             message.destination_hash,
             message.timestamp as i64,
-            u16::from(sv),
+            sv,
             packed.clone(),
             false,
         );
@@ -378,11 +380,11 @@ impl PropagationNode {
     /// [`Self::accept_message`], the node cannot decrypt or unpack this data;
     /// it indexes by the transient ID and serves the raw blob back to the
     /// destination client during `/get`.
-    pub fn accept_propagated_blob(&mut self, lxmf_data: &[u8], stamp_value: u8) -> bool {
+    pub fn accept_propagated_blob(&mut self, lxmf_data: &[u8], stamp_value: f64) -> bool {
         if lxmf_data.len() < DESTINATION_LENGTH + 1 {
             return false;
         }
-        if self.config.min_stamp_cost > 0 && stamp_value < self.config.min_stamp_cost {
+        if self.config.min_stamp_cost > 0.0 && stamp_value < self.config.min_stamp_cost {
             return false;
         }
 
@@ -416,7 +418,7 @@ impl PropagationNode {
             transient_id,
             destination_hash,
             crate::now_f64() as i64,
-            u16::from(stamp_value),
+            stamp_value,
             lxmf_data.to_vec(),
             false,
         );
@@ -447,12 +449,12 @@ impl PropagationNode {
         &mut self,
         lxmf_data: &[u8],
         stamp_data: &[u8; 32],
-        stamp_value: u8,
+        stamp_value: f64,
     ) -> bool {
         if lxmf_data.len() < DESTINATION_LENGTH + 1 {
             return false;
         }
-        if self.config.min_stamp_cost > 0 && stamp_value < self.config.min_stamp_cost {
+        if self.config.min_stamp_cost > 0.0 && stamp_value < self.config.min_stamp_cost {
             return false;
         }
 
@@ -491,7 +493,7 @@ impl PropagationNode {
             transient_id,
             destination_hash,
             crate::now_f64() as i64,
-            u16::from(stamp_value),
+            stamp_value,
             stored_data.clone(),
             true,
         );
@@ -653,7 +655,7 @@ impl PropagationNode {
                     }
                 }
             }
-            self.last_offer_times
+            self.invalid_stamp_times
                 .retain(|_, last_offer| now <= *last_offer + PN_STAMP_THROTTLE as f64);
             self.sync_sessions
                 .retain(|_, session| !session.idle_for(SYNC_SESSION_IDLE_TIMEOUT));
@@ -663,7 +665,7 @@ impl PropagationNode {
         let before = before_ids.len();
         self.store.cull_expired(self.config.max_message_age);
         self.store.cull_by_weight(self.config.max_storage);
-        self.last_offer_times
+        self.invalid_stamp_times
             .retain(|_, last_offer| now <= *last_offer + PN_STAMP_THROTTLE as f64);
         self.sync_sessions
             .retain(|_, session| !session.idle_for(SYNC_SESSION_IDLE_TIMEOUT));
@@ -713,21 +715,20 @@ impl PropagationNode {
     pub fn create_offer(
         &self,
         _peer_hash: [u8; 16],
-        peer_min_stamp_cost: Option<u8>,
+        peer_min_stamp_cost: Option<f64>,
     ) -> Vec<PropagationTransientId> {
         if self.storage_authoritative {
             return self
                 .storage_metadata_all()
                 .into_iter()
                 .filter(|metadata| {
-                    peer_min_stamp_cost
-                        .is_none_or(|minimum| metadata.stamp_value >= u16::from(minimum))
+                    peer_min_stamp_cost.is_none_or(|minimum| metadata.stamp_value >= minimum)
                 })
                 .map(|metadata| metadata.transient_id)
                 .collect();
         }
         match peer_min_stamp_cost {
-            Some(min_cost) if min_cost > 0 => self
+            Some(min_cost) if min_cost > 0.0 => self
                 .store
                 .entries()
                 .filter(|e| e.stamp_value >= min_cost)
@@ -950,12 +951,21 @@ impl PropagationNode {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        if let Some(&last_time) = self.last_offer_times.get(&ctx.peer_hash)
+        if !ctx.identity_known {
+            return Self::encode_offer_response(&OfferResponse::ErrorNoIdentity);
+        }
+        if ctx.is_throttled {
+            return Self::encode_offer_response(&OfferResponse::ErrorThrottled);
+        }
+        if let Some(&last_time) = self.invalid_stamp_times.get(&ctx.peer_hash)
             && now - last_time < PN_STAMP_THROTTLE as f64
         {
             return Self::encode_offer_response(&OfferResponse::ErrorThrottled);
         }
 
+        if !ctx.access_allowed {
+            return Self::encode_offer_response(&OfferResponse::ErrorNoAccess);
+        }
         let (peering_key, offered_ids) = match Self::decode_offer_request(request_data) {
             Some(parsed) => parsed,
             None => {
@@ -965,7 +975,7 @@ impl PropagationNode {
 
         // Python validates peering_id = local_identity.hash || remote_identity.hash.
         let peering_key_valid = if peering_key.is_empty() {
-            self.config.peering_cost == 0
+            self.config.peering_cost == 0.0
         } else if peering_key.len() == 32 {
             if let (Some(local_hash), Some(remote_hash)) =
                 (ctx.local_identity_hash, ctx.remote_identity_hash)
@@ -991,8 +1001,6 @@ impl PropagationNode {
             peering_key_valid,
             &offered_ids,
         );
-
-        self.last_offer_times.insert(ctx.peer_hash, now);
 
         Self::encode_offer_response(&response)
     }
@@ -1020,6 +1028,41 @@ impl PropagationNode {
         }
 
         Some((peering_key, offered_ids))
+    }
+
+    pub fn record_offer_result(
+        &mut self,
+        link_id: [u8; 16],
+        identity: Option<[u8; 16]>,
+        response: &[u8],
+    ) {
+        self.validated_links.remove(&link_id);
+        if let Some(identity) = identity
+            && matches!(
+                OfferResponse::from_msgpack(response),
+                OfferResponse::HaveAll | OfferResponse::WantAll | OfferResponse::WantSome(_)
+            )
+        {
+            self.validated_links
+                .retain(|_, (_, time)| time.elapsed() < SYNC_SESSION_IDLE_TIMEOUT);
+            let peer = rns_identity::destination::Destination::hash_from_name_and_identity(
+                "lxmf.propagation",
+                Some(&identity),
+            );
+            self.validated_links
+                .insert(link_id, (peer, std::time::Instant::now()));
+        }
+    }
+
+    pub fn take_validated_peer(&mut self, link_id: &[u8; 16]) -> Option<[u8; 16]> {
+        self.validated_links
+            .remove(link_id)
+            .filter(|(_, time)| time.elapsed() < SYNC_SESSION_IDLE_TIMEOUT)
+            .map(|(peer, _)| peer)
+    }
+
+    pub fn throttle_invalid_stamp(&mut self, peer: [u8; 16]) {
+        self.invalid_stamp_times.insert(peer, crate::now_f64());
     }
 
     /// Handle a Link REQUEST at the `/get` path for client download. Python
@@ -1231,6 +1274,70 @@ impl PropagationNode {
         read_planned_messages(&self.plan_message_reads(requested_ids))
     }
 
+    /// Select only stamped entries, before reading their payloads. The peer
+    /// transfer budget includes 16 bytes per entry and 24 bytes per batch.
+    pub(crate) fn sync_messages(&self, peer: &LxmPeer) -> Vec<(PropagationTransientId, Vec<u8>)> {
+        let now = crate::now_f64();
+        let mut entries = if self.storage_authoritative {
+            self.storage_metadata_all()
+                .into_iter()
+                .filter(|m| m.stamped)
+                .map(|m| {
+                    let mut e = PropagationEntry::new_stamped(
+                        m.transient_id,
+                        m.message_hash,
+                        m.destination_hash,
+                        m.payload_size,
+                        m.stamp_value,
+                    );
+                    e.stored_at = m.stored_at as f64;
+                    e
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.store
+                .entries()
+                .filter(|e| e.stamped)
+                .cloned()
+                .collect()
+        };
+        entries.retain(|e| {
+            !peer.has_handled(&e.transient_id)
+                && e.stamp_value >= peer.minimum_accepted_stamp_cost()
+        });
+        entries.sort_by(|a, b| {
+            self.store
+                .compute_weight(a, now)
+                .total_cmp(&self.store.compute_weight(b, now))
+        });
+        let transfer = peer
+            .propagation_transfer_limit
+            .unwrap_or(PROPAGATION_LIMIT as f64)
+            * 1000.0;
+        let sync = peer.propagation_sync_limit.unwrap_or(SYNC_LIMIT as f64) * 1000.0;
+        let mut total = 24.0;
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let size = entry.size as f64 + 16.0;
+                if size > transfer || total + size >= sync {
+                    return None;
+                }
+                let id = entry.transient_id;
+                let data = self
+                    .storage
+                    .message_payload(&id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        std::fs::read(self.storage_path.as_ref()?.join(entry.filename())).ok()
+                    })?;
+                total += size;
+                Some((id, data))
+            })
+            .collect()
+    }
+
     /// Produce a `SyncOffer` listing message IDs the peer has not yet handled.
     /// The caller sends it over an established link. Python reference:
     /// LXMRouter.sync_request_received().
@@ -1391,7 +1498,7 @@ mod tests {
         vec![byte; 32]
     }
 
-    fn peering_key(local_identity: &[u8; 16], remote_identity: &[u8; 16], cost: u8) -> [u8; 32] {
+    fn peering_key(local_identity: &[u8; 16], remote_identity: &[u8; 16], cost: f64) -> [u8; 32] {
         let mut peering_id = Vec::with_capacity(32);
         peering_id.extend_from_slice(local_identity);
         peering_id.extend_from_slice(remote_identity);
@@ -1491,14 +1598,14 @@ mod tests {
             Box::new(MemoryStorage::new()),
         );
 
-        assert!(node.accept_propagated_blob(&first, 0));
-        assert!(!node.accept_propagated_blob(&second, 0));
+        assert!(node.accept_propagated_blob(&first, 0.0));
+        assert!(!node.accept_propagated_blob(&second, 0.0));
         assert_eq!(node.message_count(), 1);
         assert_eq!(node.total_size(), first.len());
 
         let oversized = [[0x33; 16].as_slice(), &[0x04, 0x05, 0x06][..]].concat();
         assert_eq!(oversized.len(), first.len() + 1);
-        assert!(!node.accept_propagated_blob(&oversized, 0));
+        assert!(!node.accept_propagated_blob(&oversized, 0.0));
         assert_eq!(node.message_count(), 1);
         assert_eq!(node.total_size(), first.len());
     }
@@ -1734,20 +1841,54 @@ mod tests {
     }
 
     #[test]
+    fn verified_offer_is_bound_to_one_link_and_allows_retry() {
+        let mut node = PropagationNode::new(
+            PropagationNodeConfig {
+                peering_cost: 0.0,
+                ..Default::default()
+            },
+            [1; 16],
+        );
+        let id = [2; 16];
+        let peer = rns_identity::destination::Destination::hash_from_name_and_identity(
+            "lxmf.propagation",
+            Some(&id),
+        );
+        let handler = crate::handlers::PropagationRequestHandler::new([1; 16]);
+        let data = crate::encode_value(&rmpv::Value::Array(vec![
+            rmpv::Value::Binary(vec![0; 32]),
+            rmpv::Value::Array(vec![]),
+        ]));
+        for _ in 0..2 {
+            let response = handler.handle_offer_request(Some(&id), &data, &mut node);
+            node.record_offer_result([3; 16], Some(id), &response);
+            assert_eq!(node.take_validated_peer(&[4; 16]), None);
+            assert_eq!(node.take_validated_peer(&[3; 16]), Some(peer));
+            assert_eq!(node.take_validated_peer(&[3; 16]), None);
+        }
+        node.throttle_invalid_stamp(peer);
+        let response = handler.handle_offer_request(Some(&id), &data, &mut node);
+        assert!(matches!(
+            OfferResponse::from_msgpack(&response),
+            OfferResponse::ErrorThrottled
+        ));
+    }
+
+    #[test]
     fn test_tick_culls_expired_offer_throttles() {
         let mut node = PropagationNode::new(PropagationNodeConfig::default(), [0xAA; 16]);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        node.last_offer_times
+        node.invalid_stamp_times
             .insert([0x01; 16], now - PN_STAMP_THROTTLE as f64 - 1.0);
-        node.last_offer_times.insert([0x02; 16], now);
+        node.invalid_stamp_times.insert([0x02; 16], now);
 
         node.tick();
 
-        assert!(!node.last_offer_times.contains_key(&[0x01; 16]));
-        assert!(node.last_offer_times.contains_key(&[0x02; 16]));
+        assert!(!node.invalid_stamp_times.contains_key(&[0x01; 16]));
+        assert!(node.invalid_stamp_times.contains_key(&[0x02; 16]));
     }
 
     #[test]
@@ -1874,8 +2015,8 @@ mod tests {
             Box::new(MemoryStorage::new()),
         );
         node.prioritise_destination(prioritised_destination);
-        assert!(node.accept_propagated_blob(&prioritised, 0));
-        assert!(node.accept_propagated_blob(&ordinary, 0));
+        assert!(node.accept_propagated_blob(&prioritised, 0.0));
+        assert!(node.accept_propagated_blob(&ordinary, 0.0));
 
         node.config.max_storage = prioritised.len();
         node.tick();
@@ -1960,6 +2101,45 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
+    fn sqlite_sync_preserves_stamp_and_applies_fractional_cost_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("node.db");
+        let body = vec![0x13; 152];
+        let stamp = [0x42; 32];
+        {
+            let storage = crate::storage::spawn_sqlite_storage_actor(db.clone()).unwrap();
+            let mut node =
+                PropagationNode::with_shared_storage_backend(Default::default(), [1; 16], storage);
+            assert!(node.accept_stamped_propagated_blob(&body, &stamp, 4.296875));
+        }
+        let storage = crate::storage::spawn_sqlite_storage_actor(db).unwrap();
+        let node =
+            PropagationNode::with_shared_storage_backend(Default::default(), [1; 16], storage);
+        let mut peer = LxmPeer::from_announce(
+            [2; 16],
+            1.0,
+            Some(0.2),
+            Some(0.224),
+            Some(5.25),
+            Some(1.0),
+            Some(4.0),
+        );
+        assert!(node.sync_messages(&peer).is_empty());
+        peer.propagation_sync_limit = Some(0.225);
+        let messages = node.sync_messages(&peer);
+        assert_eq!(
+            messages,
+            vec![(
+                rns_crypto::sha::full_hash(&body),
+                [body, stamp.to_vec()].concat()
+            )]
+        );
+        peer.stamp_cost = Some(5.3);
+        assert!(node.sync_messages(&peer).is_empty());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
     fn sqlite_backed_node_recovers_offers_and_payload_after_restart() {
         use crate::storage::spawn_sqlite_storage_actor;
 
@@ -1977,7 +2157,7 @@ mod tests {
                 [0x55; 16],
                 handle,
             );
-            assert!(node.accept_propagated_blob(&payload, 8));
+            assert!(node.accept_propagated_blob(&payload, 8.0));
             assert_eq!(node.message_count(), 1);
         }
 
@@ -2370,7 +2550,7 @@ mod tests {
 
     #[test]
     fn test_handle_offer_request_valid() {
-        let cost = 8;
+        let cost = 8.0;
         let local_identity = [0xAA; 16];
         let remote_identity = [0xBB; 16];
         let config = PropagationNodeConfig {
@@ -2434,7 +2614,7 @@ mod tests {
 
     #[test]
     fn test_handle_offer_request_rejects_wrong_peering_identity_order() {
-        let cost = 8;
+        let cost = 8.0;
         let local_identity = [0xAA; 16];
         let remote_identity = [0xBB; 16];
         let config = PropagationNodeConfig {
@@ -2596,7 +2776,7 @@ mod tests {
 
         let mut lxmf_data = vec![0xBB; 16];
         lxmf_data.extend_from_slice(&[0xCC; 128]);
-        assert!(node.accept_propagated_blob(&lxmf_data, 0));
+        assert!(node.accept_propagated_blob(&lxmf_data, 0.0));
 
         let full_id = rns_crypto::sha::full_hash(&lxmf_data);
         use rmpv::Value;
@@ -2643,7 +2823,7 @@ mod tests {
         let stamp = [0x5A; 32];
         let full_id = rns_crypto::sha::full_hash(&lxmf_data);
 
-        assert!(node.accept_stamped_propagated_blob(&lxmf_data, &stamp, 0));
+        assert!(node.accept_stamped_propagated_blob(&lxmf_data, &stamp, 0.0));
 
         let peer_results = node.message_get_request(&[full_id]);
         assert_eq!(peer_results.len(), 1);
@@ -2686,7 +2866,7 @@ mod tests {
                 dir.clone(),
             )
             .unwrap();
-            assert!(node.accept_stamped_propagated_blob(&lxmf_data, &stamp, 0));
+            assert!(node.accept_stamped_propagated_blob(&lxmf_data, &stamp, 0.0));
         }
 
         let mut reloaded = PropagationNode::with_storage(
@@ -2717,7 +2897,7 @@ mod tests {
     #[test]
     fn test_accept_propagated_blob_enforces_min_stamp_cost() {
         let config = PropagationNodeConfig {
-            min_stamp_cost: 8,
+            min_stamp_cost: 8.0,
             ..Default::default()
         };
         let mut node = PropagationNode::new(config, [0xAA; 16]);
@@ -2725,10 +2905,10 @@ mod tests {
         let mut lxmf_data = vec![0xBB; 16];
         lxmf_data.extend_from_slice(&[0xCC; 128]);
 
-        assert!(!node.accept_propagated_blob(&lxmf_data, 7));
+        assert!(!node.accept_propagated_blob(&lxmf_data, 7.0));
         assert_eq!(node.message_count(), 0);
 
-        assert!(node.accept_propagated_blob(&lxmf_data, 8));
+        assert!(node.accept_propagated_blob(&lxmf_data, 8.0));
         assert_eq!(node.message_count(), 1);
     }
 
@@ -2746,7 +2926,7 @@ mod tests {
 
         let mut lxmf_data = vec![0xBB; 16];
         lxmf_data.extend_from_slice(&[0xCC; 128]);
-        assert!(node.accept_propagated_blob(&lxmf_data, 0));
+        assert!(node.accept_propagated_blob(&lxmf_data, 0.0));
         drop(node);
 
         let mut reloaded = PropagationNode::with_storage(
@@ -2850,7 +3030,7 @@ mod tests {
 
         let mut blob = vec![0xBB; 16];
         blob.extend_from_slice(&[0x11; 64]);
-        assert!(node.accept_propagated_blob(&blob, 0));
+        assert!(node.accept_propagated_blob(&blob, 0.0));
         let tid = rns_crypto::sha::full_hash(&blob);
 
         let list_req = crate::encode_value(&Value::Array(vec![Value::Nil, Value::Nil]));
@@ -2903,7 +3083,7 @@ mod tests {
 
         let mut blob = vec![0xBB; 16];
         blob.extend_from_slice(&[0x22; 48]);
-        assert!(node.accept_propagated_blob(&blob, 0));
+        assert!(node.accept_propagated_blob(&blob, 0.0));
         let tid = rns_crypto::sha::full_hash(&blob);
 
         let req = crate::encode_value(&Value::Array(vec![
@@ -2949,7 +3129,7 @@ mod tests {
         let blob_b = make_blob(0x02, 350);
         let blob_c = make_blob(0x03, 50);
         for blob in [&blob_a, &blob_b, &blob_c] {
-            assert!(node.accept_propagated_blob(blob, 0));
+            assert!(node.accept_propagated_blob(blob, 0.0));
         }
 
         let wants: Vec<Value> = [&blob_a, &blob_b, &blob_c]
@@ -2996,7 +3176,7 @@ mod tests {
         let blob_small = make_blob(0x05, 100);
         let blob_mid = make_blob(0x06, 200);
         for blob in [&blob_large, &blob_small, &blob_mid] {
-            assert!(node.accept_propagated_blob(blob, 0));
+            assert!(node.accept_propagated_blob(blob, 0.0));
         }
 
         let list_req = crate::encode_value(&Value::Array(vec![Value::Nil, Value::Nil]));
@@ -3022,7 +3202,7 @@ mod tests {
     #[test]
     fn test_stamp_cost_validation_rejects_unstamped() {
         let config = PropagationNodeConfig {
-            min_stamp_cost: 8,
+            min_stamp_cost: 8.0,
             ..Default::default()
         };
         let mut node = PropagationNode::new(config, [0xAA; 16]);
@@ -3035,7 +3215,7 @@ mod tests {
     #[test]
     fn test_stamp_cost_zero_accepts_all() {
         let config = PropagationNodeConfig {
-            min_stamp_cost: 0,
+            min_stamp_cost: 0.0,
             ..Default::default()
         };
         let mut node = PropagationNode::new(config, [0xAA; 16]);
@@ -3054,7 +3234,7 @@ mod tests {
             message_hash: [0x11; 32],
             destination_hash: [0xCC; 16],
             stored_at: 1000.0,
-            stamp_value: 20,
+            stamp_value: 20.0,
             size: 100,
             collected: false,
             stamped: false,
@@ -3064,7 +3244,7 @@ mod tests {
             message_hash: [0x22; 32],
             destination_hash: [0xCC; 16],
             stored_at: 1000.0,
-            stamp_value: 5,
+            stamp_value: 5.0,
             size: 100,
             collected: false,
             stamped: false,
@@ -3075,11 +3255,11 @@ mod tests {
         let all = node.create_offer([0xFF; 16], None);
         assert_eq!(all.len(), 2);
 
-        let filtered = node.create_offer([0xFF; 16], Some(10));
+        let filtered = node.create_offer([0xFF; 16], Some(10.0));
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0], tid(0x01));
 
-        let all2 = node.create_offer([0xFF; 16], Some(0));
+        let all2 = node.create_offer([0xFF; 16], Some(0.0));
         assert_eq!(all2.len(), 2);
     }
 }

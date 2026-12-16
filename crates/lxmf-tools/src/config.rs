@@ -16,7 +16,8 @@ lxmf:
   display_name: Anonymous Peer
   announce_at_start: false
   # announce_interval: 360
-  delivery_transfer_max_accepted_size: 1000
+  # stamp_cost: 12.0
+  delivery_transfer_max_accepted_size: 1
   # on_inbound: /path/to/handler
 
 propagation:
@@ -128,7 +129,29 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .lxmf
+            .stamp_cost
+            .is_some_and(|cost| !cost.is_finite() || cost >= 100.0)
+        {
+            return Err(ConfigError::Validation(
+                "lxmf.stamp_cost must be finite and below 100".into(),
+            ));
+        }
         for (field, value) in [
+            (
+                "propagation.propagation_stamp_cost_target",
+                self.propagation.propagation_stamp_cost_target,
+            ),
+            (
+                "propagation.propagation_stamp_cost_flexibility",
+                self.propagation.propagation_stamp_cost_flexibility,
+            ),
+            ("propagation.peering_cost", self.propagation.peering_cost),
+            (
+                "propagation.remote_peering_cost_max",
+                self.propagation.remote_peering_cost_max,
+            ),
             (
                 "lxmf.delivery_transfer_max_accepted_size",
                 self.lxmf.delivery_transfer_max_accepted_size,
@@ -193,7 +216,7 @@ pub struct LxmfConfig {
     pub announce_at_start: bool,
     /// Minutes; converted to seconds for runtime.
     pub announce_interval: Option<u64>,
-    pub stamp_cost: Option<u8>,
+    pub stamp_cost: Option<f64>,
     /// KiB.
     pub delivery_transfer_max_accepted_size: f64,
     pub on_inbound: Option<String>,
@@ -205,8 +228,8 @@ impl Default for LxmfConfig {
             display_name: "Anonymous Peer".into(),
             announce_at_start: false,
             announce_interval: None,
-            stamp_cost: None,
-            delivery_transfer_max_accepted_size: 1000.0,
+            stamp_cost: Some(12.0),
+            delivery_transfer_max_accepted_size: 1.0,
             on_inbound: None,
         }
     }
@@ -232,10 +255,10 @@ pub struct PropagationConfig {
     pub propagation_message_max_accepted_size: f64,
     /// KiB.
     pub propagation_sync_max_accepted_size: f64,
-    pub propagation_stamp_cost_target: u8,
-    pub propagation_stamp_cost_flexibility: u8,
-    pub peering_cost: u8,
-    pub remote_peering_cost_max: u8,
+    pub propagation_stamp_cost_target: f64,
+    pub propagation_stamp_cost_flexibility: f64,
+    pub peering_cost: f64,
+    pub remote_peering_cost_max: f64,
     pub control_allowed: Vec<String>,
     pub static_peers: Vec<String>,
     pub prioritise_destinations: Vec<String>,

@@ -81,6 +81,7 @@ pub struct LxMessage {
     pub stamp: Option<Vec<u8>>,
     /// Propagation PoW stamp, if present (32 bytes).
     pub propagation_stamp: Option<[u8; 32]>,
+    pub propagation_target_cost: Option<f64>,
     pub ratchet_id: Option<[u8; 32]>,
     pub delivery_attempts: u32,
     /// Unix timestamp of the last delivery attempt; 0.0 means never attempted.
@@ -98,11 +99,11 @@ pub struct LxMessage {
     /// Full hash used by the propagation offer/get protocol.
     pub transient_id: Option<PropagationTransientId>,
     /// Destination-required stamp cost for outbound stamp generation.
-    pub stamp_cost: Option<u8>,
+    pub stamp_cost: Option<f64>,
     /// Outbound ticket for stamp bypass (16 bytes).
     pub outbound_ticket: Option<[u8; 16]>,
-    /// Computed stamp value: leading zero bits, or `COST_TICKET`.
-    pub stamp_value: Option<u16>,
+    /// Computed fractional stamp value, or `COST_TICKET`.
+    pub stamp_value: Option<f64>,
     pub unverified_reason: Option<UnverifiedReason>,
     pub representation: DeliveryRepresentation,
     pub transport_encrypted: bool,
@@ -141,6 +142,7 @@ impl LxMessage {
         let envelope = OutboundStorageEnvelopeV1 {
             version: 1,
             container: self.pack_container()?,
+            propagation_target_cost: self.propagation_target_cost,
             propagation_stamp: self.propagation_stamp.map(|stamp| stamp.to_vec()),
             ratchet_id: self.ratchet_id.map(|ratchet| ratchet.to_vec()),
             stamp_cost: self.stamp_cost,
@@ -163,6 +165,9 @@ impl LxMessage {
             )));
         }
         let mut message = Self::unpack_container(&envelope.container)?;
+        // Outbound jobs may still acquire a deferred stamp after restoration.
+        message.wire_payload = None;
+        message.propagation_target_cost = envelope.propagation_target_cost;
         message.propagation_stamp =
             decode_optional_fixed(envelope.propagation_stamp, "propagation stamp")?;
         message.ratchet_id = decode_optional_fixed(envelope.ratchet_id, "ratchet ID")?;
@@ -212,6 +217,7 @@ impl LxMessage {
             method,
             stamp: None,
             propagation_stamp: None,
+            propagation_target_cost: None,
             ratchet_id: None,
             delivery_attempts: 0,
             last_delivery_attempt: 0.0,
@@ -282,6 +288,7 @@ impl LxMessage {
     }
 
     pub fn set_field(&mut self, field_id: u8, data: Vec<u8>) {
+        self.wire_payload = None;
         self.fields.insert(field_id, data);
         self.msgpack_field_ids.remove(&field_id);
     }
@@ -300,6 +307,7 @@ impl LxMessage {
                 "invalid msgpack field: trailing bytes".to_string(),
             ));
         }
+        self.wire_payload = None;
         self.fields.insert(field_id, data);
         self.msgpack_field_ids.insert(field_id);
         Ok(())
@@ -338,11 +346,26 @@ impl LxMessage {
         rmp_serde::to_vec(&payload).map_err(|e| MessageError::PackFailed(e.to_string()))
     }
 
+    /// SINGLE carries S, the signature and the final payload, including any stamp.
+    pub fn select_delivery_method(&mut self) {
+        if self.method == DeliveryMethod::Opportunistic
+            && self
+                .pack_payload()
+                .is_ok_and(|p| DESTINATION_LENGTH + SIGNATURE_LENGTH + p.len() > 383)
+        {
+            self.method = DeliveryMethod::Direct;
+        }
+    }
+
     /// Pack the full message for wire transmission as
     /// `dest_hash || src_hash || signature || payload` (Python/C++ Propagated format).
     pub fn pack(&self) -> Result<Vec<u8>, MessageError> {
         let sig = self.signature.ok_or(MessageError::NotSigned)?;
-        let payload = self.pack_payload()?;
+        // Preserve binary content, unknown extension keys and map order on receipt.
+        let payload = match &self.wire_payload {
+            Some(original) => original.clone(),
+            None => self.pack_payload()?,
+        };
 
         let mut packed =
             Vec::with_capacity(DESTINATION_LENGTH * 2 + SIGNATURE_LENGTH + payload.len());
@@ -394,8 +417,8 @@ impl LxMessage {
     pub fn pack_propagated_encrypted_with_stamp<F>(
         &mut self,
         encrypt_fn: F,
-        target_cost: u8,
-    ) -> Result<(Vec<u8>, PropagationTransientId, u32), MessageError>
+        target_cost: f64,
+    ) -> Result<(Vec<u8>, PropagationTransientId, f64), MessageError>
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, MessageError>,
     {
@@ -424,8 +447,8 @@ impl LxMessage {
     fn pack_propagated_encrypted_inner<F>(
         &mut self,
         encrypt_fn: F,
-        propagation_stamp_cost: Option<u8>,
-    ) -> Result<(Vec<u8>, PropagationTransientId, u32), MessageError>
+        propagation_stamp_cost: Option<f64>,
+    ) -> Result<(Vec<u8>, PropagationTransientId, f64), MessageError>
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, MessageError>,
     {
@@ -439,9 +462,18 @@ impl LxMessage {
 
         // transient_id is computed before the propagation stamp is appended.
         let tid = full_hash(&lxmf_data);
+        if let Some(cost) = propagation_stamp_cost
+            && self
+                .propagation_stamp
+                .as_ref()
+                .is_some_and(|stamp| !crate::stamper::stamp_valid(stamp, cost, &tid))
+        {
+            self.propagation_stamp = None;
+        }
         self.transient_id = Some(tid);
 
-        let mut stamp_value = 0;
+        self.propagation_target_cost = propagation_stamp_cost;
+        let mut stamp_value = 0.0;
         if let Some(target_cost) = propagation_stamp_cost
             && self.propagation_stamp.is_none()
         {
@@ -458,7 +490,7 @@ impl LxMessage {
         }
 
         if let Some(ref prop_stamp) = self.propagation_stamp {
-            if stamp_value == 0 {
+            if stamp_value == 0.0 {
                 let workblock = crate::stamper::stamp_workblock(
                     &tid,
                     crate::constants::STAMP_WORKBLOCK_EXPAND_ROUNDS_PN,
@@ -509,11 +541,7 @@ impl LxMessage {
 
     /// [`Self::unpack_propagation_wrapper`] with ingest bounds applied before
     /// any per-entry stamp validation can be reached. `max_transfer_bytes` is
-    /// the receiving node's configured propagation/transfer limit. Each stamp
-    /// validation builds a ~256 KB workblock, so a wrapper stuffed with junk
-    /// entries is a CPU-amplification vector — under-floor entries and
-    /// transfers whose entry count couldn't possibly be legitimate are
-    /// rejected cheaply here instead.
+    /// the receiving node's configured transfer limit.
     pub fn unpack_propagation_wrapper_bounded(
         data: &[u8],
         max_transfer_bytes: usize,
@@ -593,6 +621,7 @@ impl LxMessage {
             method: DeliveryMethod::Direct,
             stamp: payload.stamp,
             propagation_stamp: None,
+            propagation_target_cost: None,
             ratchet_id: None,
             delivery_attempts: 0,
             last_delivery_attempt: 0.0,
@@ -659,14 +688,15 @@ impl LxMessage {
 
         let mut fields = BTreeMap::new();
         let mut msgpack_field_ids = BTreeSet::new();
+        if !arr[3].is_nil() && !arr[3].is_map() {
+            return Err(MessageError::UnpackFailed("fields must be a map".into()));
+        }
         if let Some(map_entries) = arr[3].as_map() {
             for (k, v) in map_entries {
-                // Field keys >= 0x80 pack as negative fixint; accept either encoding.
-                let key = k
-                    .as_u64()
-                    .map(|v| v as u8)
-                    .or_else(|| k.as_i64().map(|v| v as u8))
-                    .unwrap_or(0);
+                // Wider extension keys remain in the signed wire payload.
+                let Some(key) = k.as_u64().and_then(|id| u8::try_from(id).ok()) else {
+                    continue;
+                };
                 let value_bytes = match v {
                     rmpv::Value::Binary(b) => b.clone(),
                     other => {
@@ -684,9 +714,7 @@ impl LxMessage {
 
         let stamp = if arr.len() > 4 {
             match &arr[4] {
-                rmpv::Value::Binary(b) if b.len() == TICKET_LENGTH || b.len() == 32 => {
-                    Some(b.clone())
-                }
+                rmpv::Value::Binary(b) => Some(b.clone()),
                 // Older Rust builds encoded fixed-size stamps as an array of integers.
                 rmpv::Value::Array(elems) if elems.len() == TICKET_LENGTH || elems.len() == 32 => {
                     let mut s = Vec::with_capacity(elems.len());
@@ -761,6 +789,7 @@ impl LxMessage {
         let message_hash = sha256(&signed_data);
         signed_data.extend_from_slice(&message_hash);
 
+        self.wire_payload = None;
         self.signature = Some(signing_key.sign(&signed_data));
         self.hash = Some(message_hash);
         self.message_id = Some(message_hash);
@@ -789,6 +818,7 @@ impl LxMessage {
         let signature = sign_fn(&signed_data)
             .map_err(|e| MessageError::PackFailed(format!("signing failed: {e}")))?;
 
+        self.wire_payload = None;
         self.signature = Some(signature);
         self.hash = Some(message_hash);
         self.message_id = Some(message_hash);
@@ -871,7 +901,7 @@ impl LxMessage {
             && let Some((stamp, value)) =
                 crate::stamper::generate_stamp(&message_id, cost, STAMP_WORKBLOCK_EXPAND_ROUNDS)
         {
-            self.stamp_value = Some(value as u16);
+            self.stamp_value = Some(value);
             self.stamp = Some(stamp.to_vec());
             return Some(stamp.to_vec());
         }
@@ -888,7 +918,7 @@ impl LxMessage {
     ///   2. If no ticket match, validate as PoW stamp
     pub fn validate_stamp_with_tickets(
         &mut self,
-        target_cost: u8,
+        target_cost: f64,
         tickets: Option<&[Vec<u8>]>,
     ) -> bool {
         let message_id = match self.message_id.or(self.hash) {
@@ -919,16 +949,13 @@ impl LxMessage {
             }
         }
 
-        let Ok(stamp) = <&[u8; 32]>::try_from(stamp) else {
-            return false;
-        };
-        let workblock = crate::stamper::stamp_workblock(&message_id, STAMP_WORKBLOCK_EXPAND_ROUNDS);
-        if crate::stamper::stamp_valid(stamp, target_cost, &workblock) {
-            self.stamp_value = Some(crate::stamper::stamp_value(&workblock, stamp) as u16);
-            return true;
-        }
-
-        false
+        self.stamp_value = crate::stamper::validated_value(
+            &message_id,
+            stamp,
+            target_cost,
+            STAMP_WORKBLOCK_EXPAND_ROUNDS_LEGACY,
+        );
+        self.stamp_value.is_some()
     }
 
     pub fn cancel(&mut self) {
@@ -1153,10 +1180,12 @@ struct OutboundStorageEnvelopeV1 {
     )]
     container: Vec<u8>,
     propagation_stamp: Option<Vec<u8>>,
+    #[serde(default)]
+    propagation_target_cost: Option<f64>,
     ratchet_id: Option<Vec<u8>>,
-    stamp_cost: Option<u8>,
+    stamp_cost: Option<f64>,
     outbound_ticket: Option<Vec<u8>>,
-    stamp_value: Option<u16>,
+    stamp_value: Option<f64>,
     representation: u8,
     auto_compress: bool,
 }
@@ -2147,9 +2176,9 @@ mod tests {
         message.method = DeliveryMethod::Propagated;
         message.propagation_stamp = Some([0x11; 32]);
         message.ratchet_id = Some([0x22; 32]);
-        message.stamp_cost = Some(7);
+        message.stamp_cost = Some(7.0);
         message.outbound_ticket = Some([0x33; 16]);
-        message.stamp_value = Some(9);
+        message.stamp_value = Some(9.0);
         message.representation = DeliveryRepresentation::Resource;
         message.auto_compress = false;
 
@@ -2164,9 +2193,9 @@ mod tests {
         assert_eq!(decoded.method, DeliveryMethod::Propagated);
         assert_eq!(decoded.propagation_stamp, Some([0x11; 32]));
         assert_eq!(decoded.ratchet_id, Some([0x22; 32]));
-        assert_eq!(decoded.stamp_cost, Some(7));
+        assert_eq!(decoded.stamp_cost, Some(7.0));
         assert_eq!(decoded.outbound_ticket, Some([0x33; 16]));
-        assert_eq!(decoded.stamp_value, Some(9));
+        assert_eq!(decoded.stamp_value, Some(9.0));
         assert_eq!(decoded.representation, DeliveryRepresentation::Resource);
         assert!(!decoded.auto_compress);
     }
@@ -2428,7 +2457,7 @@ mod tests {
         let stamp = truncated_hash(&material).to_vec();
         msg.stamp = Some(stamp);
 
-        let valid = msg.validate_stamp_with_tickets(16, Some(std::slice::from_ref(&ticket)));
+        let valid = msg.validate_stamp_with_tickets(16.0, Some(std::slice::from_ref(&ticket)));
         assert!(valid);
         assert_eq!(msg.stamp_value, Some(COST_TICKET));
     }
@@ -2446,7 +2475,7 @@ mod tests {
         msg.sign(&key).unwrap();
         msg.stamp = Some(vec![0xFF; 32]);
 
-        let valid = msg.validate_stamp_with_tickets(16, Some(&[vec![0x42; 16]]));
+        let valid = msg.validate_stamp_with_tickets(16.0, Some(&[vec![0x42; 16]]));
         // Must fail both the ticket check and the PoW check
         assert!(!valid);
     }
@@ -2464,7 +2493,7 @@ mod tests {
         msg.sign(&key).unwrap();
         msg.stamp = None;
 
-        let valid = msg.validate_stamp_with_tickets(16, None);
+        let valid = msg.validate_stamp_with_tickets(16.0, None);
         assert!(!valid);
     }
 
@@ -2510,14 +2539,14 @@ mod tests {
         msg.sign(&key).unwrap();
 
         let (propagation_packed, _tid, _value) = msg
-            .pack_propagated_encrypted_with_stamp(|plaintext| Ok(plaintext.to_vec()), 0)
+            .pack_propagated_encrypted_with_stamp(|plaintext| Ok(plaintext.to_vec()), 0.0)
             .unwrap();
 
         let (_, entries) = LxMessage::unpack_propagation_wrapper(&propagation_packed).unwrap();
         let lxmf_entry = &entries[0];
         assert_eq!(lxmf_entry.len(), msg.pack().unwrap().len() + 32);
         assert_eq!(&lxmf_entry[lxmf_entry.len() - 32..], &[0u8; 32]);
-        assert!(crate::stamper::validate_pn_stamp(lxmf_entry, 0).is_some());
+        assert!(crate::stamper::validate_pn_stamp(lxmf_entry, 0.0).is_some());
     }
 
     #[test]

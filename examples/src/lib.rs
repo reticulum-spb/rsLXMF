@@ -308,7 +308,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let mut receiver_identity =
-            DeliveryIdentity::new(Identity::new(), Some("Anonymous Peer".into()), Some(8)).unwrap();
+            DeliveryIdentity::new(Identity::new(), Some("Anonymous Peer".into()), Some(8.0))
+                .unwrap();
         let receiver_hash = receiver_identity.destination_hash();
         let (delivery_tx, delivery_rx) = mpsc::channel(64);
         let (packet_tx, mut packet_rx) = mpsc::channel(8);
@@ -337,7 +338,7 @@ mod tests {
             .unwrap();
 
         let mut sender_identity =
-            DeliveryIdentity::new(Identity::new(), Some("Rust Sender".into()), Some(8)).unwrap();
+            DeliveryIdentity::new(Identity::new(), Some("Rust Sender".into()), Some(8.0)).unwrap();
         announce(&sender_runtime, &mut sender_identity)
             .await
             .unwrap();

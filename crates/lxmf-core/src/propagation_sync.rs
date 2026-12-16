@@ -37,6 +37,7 @@ pub struct PropagationSyncTask {
     sync_started: Option<Instant>,
     sync_timeout: Duration,
     peer: Option<LxmPeer>,
+    known_peers: HashMap<[u8; 16], LxmPeer>,
     runtime: Option<ReticulumHandle>,
     identity_pub: Option<[u8; 64]>,
     identity_key: Option<Ed25519PrivateKey>,
@@ -87,6 +88,7 @@ impl PropagationSyncTask {
             sync_started: None,
             sync_timeout: Duration::from_secs(120),
             peer: None,
+            known_peers: HashMap::new(),
             runtime: None,
             identity_pub: None,
             identity_key: None,
@@ -108,12 +110,35 @@ impl PropagationSyncTask {
         self.identity_key = Some(identity_key);
     }
 
+    pub fn update_peer(
+        &mut self,
+        hash: [u8; 16],
+        data: &crate::handlers::PropagationNodeAnnounceData,
+    ) {
+        let peer = self
+            .known_peers
+            .entry(hash)
+            .or_insert_with(|| LxmPeer::new(hash));
+        peer.peering_timebase = data.timebase as f64;
+        peer.peering_cost = data.peering_cost;
+        peer.stamp_cost = Some(data.stamp_cost);
+        peer.stamp_cost_flexibility = Some(data.stamp_flex);
+        peer.propagation_transfer_limit = Some(data.transfer_limit as f64);
+        peer.propagation_sync_limit = Some(data.sync_limit as f64);
+    }
+
+    pub fn remove_peer(&mut self, hash: &[u8; 16]) {
+        self.known_peers.remove(hash);
+        if self.node_dest_hash.as_ref() == Some(hash) {
+            self.node_dest_hash = None;
+        }
+    }
+
     pub fn set_node(&mut self, dest_hash: [u8; 16]) {
         self.node_dest_hash = Some(dest_hash);
     }
 
     pub fn request_sync_now(&mut self, dest_hash: [u8; 16]) {
-        self.node_dest_hash = Some(dest_hash);
         if self.state == SyncTaskState::Idle {
             self.start_sync(dest_hash);
             self.last_sync = Instant::now();
@@ -140,6 +165,13 @@ impl PropagationSyncTask {
     pub fn tick(&mut self) {
         if let Ok(success) = self.workflow_rx.try_recv() {
             self.workflow_active = false;
+            if success
+                && let Some(active) = self.peer.as_mut()
+                && let Some(peer) = self.known_peers.get_mut(&active.destination_hash)
+                && let Some(ids) = active.currently_transferring_messages.take()
+            {
+                peer.handled_messages.extend(ids);
+            }
             self.state = if success {
                 SyncTaskState::Complete
             } else {
@@ -161,7 +193,12 @@ impl PropagationSyncTask {
         match self.state {
             SyncTaskState::Idle => {
                 if self.last_sync.elapsed() >= self.sync_interval
-                    && let Some(node_hash) = self.node_dest_hash
+                    && let Some(node_hash) = self.node_dest_hash.or_else(|| {
+                        self.known_peers
+                            .values()
+                            .min_by(|a, b| a.last_sync_attempt.total_cmp(&b.last_sync_attempt))
+                            .map(|p| p.destination_hash)
+                    })
                 {
                     if self.message_count() > 0 {
                         self.start_sync(node_hash);
@@ -214,21 +251,50 @@ impl PropagationSyncTask {
             self.state = SyncTaskState::Failed;
             return false;
         };
-        let mut peer = LxmPeer::new(node_hash);
-        if !peer.generate_peering_key(&remote_identity.hash, &local_identity.hash) {
-            self.state = SyncTaskState::Failed;
-            return false;
-        }
-        let peering_key = peer
-            .peering_key
-            .as_ref()
-            .map(|(key, _)| key.to_vec())
-            .unwrap_or_default();
-        let Some((offer_data, offered_messages)) = self.prepare_offer(node_hash, peering_key)
+        let peer = self
+            .known_peers
+            .entry(node_hash)
+            .or_insert_with(|| LxmPeer::new(node_hash));
+        peer.last_sync_attempt = crate::now_f64();
+        let Some(offered_messages) = self
+            .propagation_node
+            .lock()
+            .ok()
+            .map(|node| node.sync_messages(peer))
         else {
             self.state = SyncTaskState::Failed;
             return false;
         };
+        if offered_messages.is_empty() {
+            self.last_sync = Instant::now();
+            return false;
+        }
+        if !peer.generate_peering_key(&remote_identity.hash, &local_identity.hash) {
+            self.state = SyncTaskState::Failed;
+            return false;
+        }
+        let ids = offered_messages
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        let offer_data = crate::encode_value(&rmpv::Value::Array(vec![
+            rmpv::Value::Binary(peer.peering_key.unwrap().0.to_vec()),
+            rmpv::Value::Array(
+                ids.iter()
+                    .map(|id| rmpv::Value::Binary(id.to_vec()))
+                    .collect(),
+            ),
+        ]));
+        let mut peer = LxmPeer::from_announce(
+            node_hash,
+            peer.peering_timebase,
+            peer.propagation_transfer_limit,
+            peer.propagation_sync_limit,
+            peer.stamp_cost,
+            peer.stamp_cost_flexibility,
+            Some(peer.peering_cost),
+        );
+        peer.currently_transferring_messages = Some(ids);
         let result_tx = self.workflow_tx.clone();
         self.workflow_active = true;
         self.state = SyncTaskState::Establishing;
@@ -249,34 +315,6 @@ impl PropagationSyncTask {
             let _ = result_tx.send(success);
         });
         true
-    }
-
-    fn prepare_offer(
-        &self,
-        node_hash: [u8; 16],
-        peering_key: Vec<u8>,
-    ) -> Option<(Vec<u8>, Vec<(PropagationTransientId, Vec<u8>)>)> {
-        let mut node = self.propagation_node.lock().ok()?;
-        let mut offer = node.prepare_sync_offer(node_hash);
-        offer.peering_key = peering_key;
-        let ids = offer
-            .transient_ids
-            .iter()
-            .cloned()
-            .map(rmpv::Value::Binary)
-            .collect();
-        let data = crate::encode_value(&rmpv::Value::Array(vec![
-            rmpv::Value::Binary(offer.peering_key),
-            rmpv::Value::Array(ids),
-        ]));
-        let offered_ids: Vec<PropagationTransientId> = offer
-            .transient_ids
-            .iter()
-            .filter_map(|id| id.as_slice().try_into().ok())
-            .collect();
-        let plan = node.plan_message_reads(&offered_ids);
-        drop(node);
-        Some((data, crate::propagation_node::read_planned_messages(&plan)))
     }
 
     pub fn message_count(&self) -> usize {
@@ -326,15 +364,28 @@ pub(crate) async fn propagation_sync_workflow(
             OfferResponse::HaveAll => Vec::new(),
             OfferResponse::WantSome(ids) => ids
                 .into_iter()
-                .filter_map(|id| id.as_slice().try_into().ok())
-                .collect(),
+                .map(|id| {
+                    let id: PropagationTransientId =
+                        id.try_into().map_err(|_| "invalid requested ID")?;
+                    if !offered_messages.iter().any(|(offered, _)| offered == &id) {
+                        return Err("unoffered ID");
+                    }
+                    Ok(id)
+                })
+                .collect::<Result<Vec<_>, &str>>()?,
             _ => return Err("peer rejected propagation offer".into()),
         };
-        for (_, message) in offered_messages
-            .into_iter()
-            .filter(|(id, _)| wanted.contains(id))
-        {
-            link.send_resource(message, true, Duration::from_secs(120))
+        if !wanted.is_empty() {
+            let entries = offered_messages
+                .into_iter()
+                .filter(|(id, _)| wanted.contains(id))
+                .map(|(_, message)| rmpv::Value::Binary(message))
+                .collect();
+            let batch = crate::encode_value(&rmpv::Value::Array(vec![
+                rmpv::Value::F64(crate::now_f64()),
+                rmpv::Value::Array(entries),
+            ]));
+            link.send_resource(batch, true, Duration::from_secs(120))
                 .await?;
         }
         link.close().await?;

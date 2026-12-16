@@ -20,7 +20,7 @@ async fn main() -> lxmf_examples::ExampleResult {
     let config_dir = args.next();
     let recipient = lxmf_examples::parse_destination_hash(&recipient)?;
     let (runtime, shutdown) = lxmf_examples::start_reticulum(config_dir.as_deref()).await?;
-    let mut source = DeliveryIdentity::new(Identity::new(), Some("Rust Sender".into()), Some(8))?;
+    let mut source = DeliveryIdentity::new(Identity::new(), Some("Rust Sender".into()), Some(8.0))?;
     lxmf_examples::announce(&runtime, &mut source).await?;
     println!(
         "Source announced: <{}>",

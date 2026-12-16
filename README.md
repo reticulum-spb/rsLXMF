@@ -6,7 +6,7 @@
 
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![LXMF 1.0.1](https://img.shields.io/badge/target-LXMF%201.0.1-success.svg)](https://github.com/markqvist/LXMF)
+[![LXMF 1.3.2](https://img.shields.io/badge/target-LXMF%201.3.2-success.svg)](https://github.com/markqvist/LXMF)
 [![Status](https://img.shields.io/badge/status-experimental-yellow.svg)](#feature-status)
 
 [LXMF Reference](https://github.com/markqvist/LXMF) |
@@ -250,7 +250,7 @@ lxmd-rs --config ~/.rsLXMF --rnsconfig ~/.rsReticulum --on-inbound /path/to/hand
 The handler receives a versioned JSON object on standard input. No argument is
 added and no `.lxm` file is created. Version 1 contains `message_id`,
 `source_hash`, `destination_hash`, `timestamp`, `title`, `content`, numeric
-`delivery_method` and `state`, optional base64 `stamp`, and a `fields` object
+`delivery_method` and `state`, boolean `signature_validated`, optional base64 `stamp`, and a `fields` object
 whose values are base64 strings. The message is durably stored in SQLite before
 the handler is started. A non-zero handler exit status is logged.
 
@@ -342,7 +342,7 @@ application envelopes.
 | Message format | Signed LXMF envelopes, custom field maps, standard reply/reaction/comment fields, propagation wrappers, `.lxm` containers, and paper URI encode/decode. |
 | Delivery | Opportunistic, Direct, Propagated, callbacks, failure callbacks, cancellation, progress state, opportunistic-to-direct downgrade, and compression signalling in delivery announces. |
 | Propagation | Disk-backed store, deposit, retrieve, peer sync, autopeer/static peers, weighted culling, duplicate checks, size checks, and stamp checks. |
-| Stamps and tickets | Soft/hard stamp validation, HKDF-expanded workblocks, cached destination stamp costs, propagation tickets, and restart-safe ticket persistence. |
+| Stamps and tickets | Soft/hard stamp validation, fractional costs, legacy HKDF validation, cached destination stamp costs, propagation tickets, and restart-safe ticket persistence. |
 | Control | `--status`, `--peers`, `--sync`, and `--break` over the propagation-control link. |
 | Access lists | `ignored` and `allowed` hash-list files in the LXMF config directory. |
 
@@ -364,8 +364,8 @@ Most daemon and control flags are implemented: `--config`, `--rnsconfig`,
 Additional rsLXMF-only flags: `--send`, `--send-file`, `--send-method`,
 `--send-timeout-secs`, and `--send-fields-json`.
 
-The detailed public API mapping and known differences from the Python
-reference are maintained in [API_COMPATIBILITY.md](API_COMPATIBILITY.md).
+Protocol compatibility checks for Python LXMF 1.3.2 and Reticulum 1.6.2
+are documented in [API_COMPATIBILITY.md](API_COMPATIBILITY.md).
 
 ## Contributing
 

@@ -46,19 +46,19 @@ pub enum TransientIdKind {
     LocallyProcessed = 2,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StoredMessageMetadata {
     pub transient_id: PropagationTransientId,
     pub message_hash: [u8; 32],
     pub destination_hash: [u8; 16],
     pub stored_at: i64,
-    pub stamp_value: u16,
+    pub stamp_value: f64,
     pub payload_size: usize,
     pub collected: bool,
     pub stamped: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StoredMessage {
     pub metadata: StoredMessageMetadata,
     pub payload: Vec<u8>,
@@ -70,7 +70,7 @@ impl StoredMessage {
         message_hash: [u8; 32],
         destination_hash: [u8; 16],
         stored_at: i64,
-        stamp_value: u16,
+        stamp_value: f64,
         payload: Vec<u8>,
         stamped: bool,
     ) -> Self {
@@ -119,7 +119,7 @@ pub struct StoredOutboundMessage {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StoredStampCost {
     pub destination_hash: [u8; 16],
-    pub cost: u8,
+    pub cost: f64,
     pub recorded_at: f64,
 }
 
@@ -609,6 +609,7 @@ impl LxmfStorage for MemoryStorage {
     }
 
     fn upsert_ticket(&mut self, ticket: &crate::ticket::Ticket) -> Result<(), StorageError> {
+        self.remove_tickets(&ticket.destination_hash)?;
         self.tickets.insert(ticket.token, ticket.clone());
         Ok(())
     }
@@ -835,9 +836,9 @@ mod tests {
     }
 
     fn message_contract(storage: &mut dyn LxmfStorage) {
-        let first = StoredMessage::new([1; 32], [11; 32], [21; 16], 100, 8, vec![1, 2], false);
-        let second = StoredMessage::new([2; 32], [12; 32], [21; 16], 200, 9, vec![3; 3], true);
-        let third = StoredMessage::new([3; 32], [13; 32], [22; 16], 300, 10, vec![4; 4], false);
+        let first = StoredMessage::new([1; 32], [11; 32], [21; 16], 100, 8.0, vec![1, 2], false);
+        let second = StoredMessage::new([2; 32], [12; 32], [21; 16], 200, 9.0, vec![3; 3], true);
+        let third = StoredMessage::new([3; 32], [13; 32], [22; 16], 300, 10.0, vec![4; 4], false);
         assert!(storage.insert_message(&second).unwrap());
         assert!(storage.insert_message(&first).unwrap());
         assert!(storage.insert_message(&third).unwrap());
@@ -894,7 +895,7 @@ mod tests {
             [0x21; 32],
             prioritised_destination,
             1_000,
-            0,
+            0.0,
             vec![0; 50],
             false,
         );
@@ -903,7 +904,7 @@ mod tests {
             [0x22; 32],
             [0xBB; 16],
             1_000,
-            0,
+            0.0,
             vec![0; 10],
             false,
         );
@@ -990,12 +991,23 @@ mod tests {
                 .token,
             ticket.token
         );
+        let newer = crate::ticket::Ticket::new([0x73; 16], destination, 150.0);
+        storage.upsert_ticket(&newer).unwrap();
+        assert_eq!(
+            storage
+                .valid_ticket(&destination, 100.0)
+                .unwrap()
+                .unwrap()
+                .token,
+            newer.token
+        );
+        assert!(storage.valid_ticket(&destination, 150.0).unwrap().is_none());
         assert!(storage.valid_ticket(&destination, 201.0).unwrap().is_none());
         assert_eq!(storage.remove_tickets(&destination).unwrap(), 1);
 
         let entry = StoredStampCost {
             destination_hash: destination,
-            cost: 9,
+            cost: 9.0,
             recorded_at: 100.0,
         };
         storage.upsert_stamp_cost(entry).unwrap();

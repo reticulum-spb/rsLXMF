@@ -34,9 +34,9 @@ pub struct RouterConfig {
     pub propagation_limit_kb: usize,
     pub delivery_limit_kb: usize,
     pub sync_limit_kb: usize,
-    pub propagation_stamp_cost: u8,
-    pub propagation_stamp_flex: u8,
-    pub stamp_cost: Option<u8>,
+    pub propagation_stamp_cost: f64,
+    pub propagation_stamp_flex: f64,
+    pub stamp_cost: Option<f64>,
     pub ext: RouterConfigExt,
 }
 
@@ -46,9 +46,9 @@ pub struct RouterConfig {
 #[derive(Debug, Clone)]
 pub struct RouterConfigExt {
     pub autopeer_maxdepth: usize,
-    pub propagation_cost_min: u8,
-    pub peering_cost: u8,
-    pub max_peering_cost: u8,
+    pub propagation_cost_min: f64,
+    pub peering_cost: f64,
+    pub max_peering_cost: f64,
     pub processing_outbound: bool,
     /// Maximum outbound messages to process per tick (`None` = unlimited).
     pub processing_limit: Option<usize>,
@@ -108,12 +108,14 @@ pub struct DeferredStampJob {
 #[derive(Debug)]
 pub enum SendError {
     MissingOutboundPropagationNode(Box<LxMessage>),
+    StampGenerationFailed(Box<LxMessage>),
 }
 
 impl SendError {
     pub fn message(&self) -> &LxMessage {
         match self {
-            Self::MissingOutboundPropagationNode(message) => message,
+            Self::MissingOutboundPropagationNode(message)
+            | Self::StampGenerationFailed(message) => message,
         }
     }
 }
@@ -121,6 +123,9 @@ impl SendError {
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::StampGenerationFailed(_) => {
+                f.write_str("unable to generate required delivery stamp")
+            }
             Self::MissingOutboundPropagationNode(_) => f.write_str(
                 "attempt to send propagated message with no outbound propagation node configured",
             ),
@@ -293,6 +298,7 @@ pub struct LxmRouter {
     pub outbound_stamp_costs: HashMap<[u8; 16], StampCostEntry>,
     #[deprecated(note = "use ticket storage-backed methods")]
     pub ticket_store: TicketStore,
+    issued_tickets: TicketStore,
     /// Identity hash → priority level.
     pub prioritized: HashMap<[u8; 16], u8>,
     pub delivery_callback: Option<DeliveryCallback>,
@@ -370,16 +376,16 @@ pub struct AutopeerCandidate {
     pub timebase: f64,
     pub transfer_limit: Option<f64>,
     pub sync_limit: Option<f64>,
-    pub stamp_cost: Option<u8>,
-    pub stamp_flexibility: Option<u8>,
-    pub peering_cost: Option<u8>,
+    pub stamp_cost: Option<f64>,
+    pub stamp_flexibility: Option<f64>,
+    pub peering_cost: Option<f64>,
     pub hops: Option<u8>,
 }
 
 /// Cached stamp cost for a destination.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StampCostEntry {
-    pub cost: u8,
+    pub cost: f64,
     pub recorded_at: f64,
 }
 
@@ -389,7 +395,9 @@ impl LxmRouter {
     }
 
     /// Construct a router with an actor-owned durable storage backend.
-    pub fn with_storage_backend(config: RouterConfig, storage: Box<dyn LxmfStorage>) -> Self {
+    pub fn with_storage_backend(mut config: RouterConfig, storage: Box<dyn LxmfStorage>) -> Self {
+        config.propagation_stamp_cost = config.propagation_stamp_cost.max(PROPAGATION_COST_MIN);
+        config.sync_limit_kb = config.sync_limit_kb.max(config.propagation_limit_kb);
         Self {
             storage,
             storage_authoritative: false,
@@ -408,6 +416,7 @@ impl LxmRouter {
             propagation_store: PropagationStore::new(),
             outbound_stamp_costs: HashMap::new(),
             ticket_store: TicketStore::new(),
+            issued_tickets: TicketStore::new(),
             prioritized: HashMap::new(),
             delivery_callback: None,
             transport_tx: None,
@@ -430,6 +439,14 @@ impl LxmRouter {
     ) -> Self {
         let mut router = Self::with_storage_backend(config, Box::new(storage));
         router.storage_authoritative = true;
+        if let Some(data) = router.state_blob("issued_tickets")
+            && let Ok(tickets) = rmp_serde::from_slice::<Vec<Ticket>>(&data)
+        {
+            for ticket in tickets {
+                router.issued_tickets.add(ticket);
+            }
+            router.issued_tickets.cull(now_f64());
+        }
         router
     }
 
@@ -890,7 +907,7 @@ impl LxmRouter {
         if message.stamp.is_none() && message.stamp_cost.is_none() {
             message.stamp_cost = self
                 .get_stamp_cost(&message.destination_hash)
-                .filter(|cost| *cost > 0);
+                .filter(|cost| *cost > 0.0);
         }
 
         if message.stamp.is_none()
@@ -901,7 +918,7 @@ impl LxmRouter {
         }
 
         if message.stamp.is_none()
-            && message.stamp_cost.unwrap_or(0) > 0
+            && message.stamp_cost.unwrap_or(0.0) > 0.0
             && (message.message_id.is_some() || message.compute_hash().is_ok())
         {
             if self.config.ext.defer_stamp_generation {
@@ -916,24 +933,13 @@ impl LxmRouter {
                     }
                     return Ok(());
                 }
-            } else {
-                message.get_stamp();
+            } else if message.get_stamp().is_none() {
+                message.mark_failed();
+                return Err(SendError::StampGenerationFailed(Box::new(message)));
             }
         }
 
-        if message.method == DeliveryMethod::Opportunistic
-            && let Ok(packed) = message.pack_payload()
-        {
-            let content_size = packed
-                .len()
-                .saturating_sub(TIMESTAMP_SIZE + STRUCT_OVERHEAD);
-            // Approximates ENCRYPTED_PACKET_MAX_CONTENT for default RNS parameters.
-            let max_content = 295;
-            if content_size > max_content {
-                message.method = DeliveryMethod::Direct;
-            }
-        }
-
+        message.select_delivery_method();
         message.state = MessageState::Outbound;
         if self.storage_authoritative {
             if !self.persist_outbound_message(&message, false) {
@@ -981,10 +987,11 @@ impl LxmRouter {
         let Some((&message_hash, message)) = self.pending_deferred_stamps.iter().next() else {
             return;
         };
-        let cost = message.stamp_cost.unwrap_or(0);
-        if cost == 0 {
+        let cost = message.stamp_cost.unwrap_or(0.0);
+        if cost == 0.0 {
             if let Some(mut message) = self.pending_deferred_stamps.remove(&message_hash) {
                 message.get_stamp();
+                message.select_delivery_method();
                 if self.storage_authoritative {
                     self.persist_outbound_message(&message, false);
                 } else {
@@ -1017,7 +1024,8 @@ impl LxmRouter {
             match stamper::generate_stamp(&message_hash, cost, STAMP_WORKBLOCK_EXPAND_ROUNDS) {
                 Some((stamp, value)) => {
                     message.stamp = Some(stamp.to_vec());
-                    message.stamp_value = Some(value as u16);
+                    message.stamp_value = Some(value);
+                    message.select_delivery_method();
                     if self.storage_authoritative {
                         self.persist_outbound_message(&message, false);
                     } else {
@@ -1044,7 +1052,8 @@ impl LxmRouter {
             Ok(stamper::DeferredStampResult::Success { stamp, value }) => {
                 if let Some(mut message) = self.pending_deferred_stamps.remove(&job.message_hash) {
                     message.stamp = Some(stamp.to_vec());
-                    message.stamp_value = Some(value as u16);
+                    message.stamp_value = Some(value);
+                    message.select_delivery_method();
                     if self.storage_authoritative {
                         self.persist_outbound_message(&message, false);
                     } else {
@@ -1064,7 +1073,8 @@ impl LxmRouter {
             Err(oneshot::error::TryRecvError::Empty) => {
                 self.active_deferred_stamp = Some(job);
             }
-            Err(oneshot::error::TryRecvError::Closed) => {
+            Ok(stamper::DeferredStampResult::Failed)
+            | Err(oneshot::error::TryRecvError::Closed) => {
                 if let Some(mut message) = self.pending_deferred_stamps.remove(&job.message_hash) {
                     message.mark_failed();
                     if self.storage_authoritative {
@@ -1094,6 +1104,10 @@ impl LxmRouter {
 
     pub fn disallow_control(&mut self, identity_hash: &[u8; 16]) {
         self.allowed_control.retain(|h| h != identity_hash);
+    }
+
+    pub fn is_ignored(&self, source: &[u8; 16]) -> bool {
+        self.ignored.contains(source)
     }
 
     pub fn ignore_destination(&mut self, dest_hash: [u8; 16]) {
@@ -1187,7 +1201,7 @@ impl LxmRouter {
         self.propagation_store.total_size()
     }
 
-    /// Generate a fresh random ticket for `destination_hash` and add it to the ticket store.
+    /// Issue or reuse a ticket for `destination_hash` and add it to the ticket store.
     ///
     /// The returned token can be shared with a peer that should bypass stamp PoW when sending
     /// to this router. Default expiry is [`TICKET_EXPIRY`] seconds.
@@ -1199,38 +1213,61 @@ impl LxmRouter {
         expiry_secs: Option<u64>,
     ) -> [u8; 16] {
         use rand::RngCore;
+        let now = now_f64();
+        self.issued_tickets.cull(now);
+        if let Some(ticket) = self
+            .issued_tickets
+            .find(&destination_hash, now + TICKET_RENEW as f64)
+        {
+            return ticket.token;
+        }
         let mut token = [0u8; TICKET_LENGTH];
         rand::thread_rng().fill_bytes(&mut token);
         let expires = now_f64() + expiry_secs.unwrap_or(TICKET_EXPIRY) as f64;
-        let ticket = Ticket::new(token, destination_hash, expires);
-        if self.storage_authoritative {
-            let _ = self.storage.upsert_ticket(&ticket);
-        } else {
-            self.ticket_store.add(ticket);
-        }
+        self.issued_tickets
+            .add(Ticket::new(token, destination_hash, expires));
+        self.save_issued_tickets();
         token
+    }
+
+    fn save_issued_tickets(&mut self) {
+        if self.storage_authoritative
+            && let Ok(data) = rmp_serde::to_vec(self.issued_tickets.all())
+            && let Err(error) = self.put_state_blob("issued_tickets", &data)
+        {
+            tracing::warn!(%error, "could not persist issued tickets");
+        }
     }
 
     /// Record an externally-provided outbound ticket so the router can use it when sending.
     ///
     /// Python reference: `LXMRouter.remember_ticket` — LXMRouter.py:1110-1113.
     pub fn remember_ticket(&mut self, destination_hash: [u8; 16], token: [u8; 16], expires: f64) {
+        if !expires.is_finite() || expires <= now_f64() {
+            return;
+        }
         let ticket = Ticket::new(token, destination_hash, expires);
         if self.storage_authoritative {
             let _ = self.storage.upsert_ticket(&ticket);
         } else {
+            self.ticket_store.remove_destination(&destination_hash);
             self.ticket_store.add(ticket);
         }
     }
 
     pub fn remove_tickets(&mut self, destination_hash: &[u8; 16]) -> usize {
-        if self.storage_authoritative {
-            self.storage
-                .remove_tickets(destination_hash)
-                .unwrap_or_default()
-        } else {
-            self.ticket_store.remove_destination(destination_hash)
+        let issued = self.issued_tickets.remove_destination(destination_hash);
+        if issued > 0 {
+            self.save_issued_tickets();
         }
+        issued
+            + if self.storage_authoritative {
+                self.storage
+                    .remove_tickets(destination_hash)
+                    .unwrap_or_default()
+            } else {
+                self.ticket_store.remove_destination(destination_hash)
+            }
     }
 
     /// Returns the token of the first valid ticket for `destination_hash`.
@@ -1273,7 +1310,7 @@ impl LxmRouter {
     ///
     /// Python reference: `LXMRouter.get_inbound_tickets` — LXMRouter.py:1133-1136.
     pub fn get_inbound_tickets(&self) -> &[Ticket] {
-        self.ticket_store.all()
+        self.issued_tickets.all()
     }
 
     /// Cancel an outbound message before it is sent.
@@ -1477,28 +1514,38 @@ impl LxmRouter {
         })
     }
 
-    /// Get the cached required stamp cost for a destination (delivery).
-    ///
-    /// Returns `None` if no announce has advertised a cost for this destination.
-    ///
-    /// Python reference: `LXMRouter.get_outbound_lxm_stamp_cost` — LXMRouter.py:1138-1147.
-    pub fn get_outbound_lxm_stamp_cost(&self, destination_hash: &[u8; 16]) -> Option<u8> {
-        self.outbound_stamp_costs
-            .get(destination_hash)
-            .map(|e| e.cost)
-    }
-
-    /// Get the propagation stamp cost for a message queued for propagation-node delivery.
-    ///
-    /// Returns the per-message `stamp_cost` recorded on the pending message when it was enqueued.
-    ///
-    /// Python reference: `LXMRouter.get_outbound_lxm_propagation_stamp_cost` — LXMRouter.py:1149-1156.
-    pub fn get_outbound_lxm_propagation_stamp_cost(&self, message_hash: &[u8; 32]) -> Option<u8> {
-        self.pending_outbound
+    fn pending_costs(&self, id: &[u8; 32]) -> Option<(Option<f64>, Option<f64>)> {
+        let costs = |m: &LxMessage| {
+            let delivery = if m.outbound_ticket.is_some() {
+                None
+            } else {
+                m.stamp_cost
+            };
+            (delivery, m.propagation_target_cost)
+        };
+        if let Some(message) = self
+            .pending_outbound
             .iter()
             .chain(self.pending_deferred_stamps.values())
-            .find(|m| m.hash.as_ref() == Some(message_hash))
-            .and_then(|m| m.stamp_cost)
+            .find(|m| m.hash.as_ref() == Some(id))
+        {
+            return Some(costs(message));
+        }
+        if !self.storage_authoritative {
+            return None;
+        }
+        let stored = self.storage.outbound_message(id).ok()??;
+        Some(costs(&self.restore_outbound_message(stored).ok()?))
+    }
+
+    /// Look up the pending message by MID. Use get_stamp_cost for a destination.
+    pub fn get_outbound_lxm_stamp_cost(&self, message_hash: &[u8; 32]) -> Option<f64> {
+        self.pending_costs(message_hash)?.0
+    }
+
+    /// PN work is independent of the delivery cost and any recipient ticket.
+    pub fn get_outbound_lxm_propagation_stamp_cost(&self, message_hash: &[u8; 32]) -> Option<f64> {
+        self.pending_costs(message_hash)?.1
     }
 
     /// Ingest an encrypted paper (`lxm://...`) URI and invoke the delivery callback as if the
@@ -1578,6 +1625,60 @@ impl LxmRouter {
         true
     }
 
+    /// Apply a verified PN announce, ignoring stale updates and dynamic path responses.
+    pub fn update_peer_announce(
+        &mut self,
+        hash: [u8; 16],
+        data: &crate::handlers::PropagationNodeAnnounceData,
+        hops: u8,
+        path_response: bool,
+    ) -> bool {
+        let is_static = self.static_peers.contains(&hash);
+        if path_response && !is_static {
+            return false;
+        }
+        if self
+            .peers
+            .get(&hash)
+            .is_some_and(|p| p.peering_timebase > data.timebase as f64)
+        {
+            return false;
+        }
+        if !is_static
+            && (!data.node_state
+                || hops as usize > self.config.ext.autopeer_maxdepth
+                || data.peering_cost > self.config.ext.max_peering_cost)
+        {
+            self.unpeer(&hash);
+            return false;
+        }
+        if !self.has_peer(&hash)
+            && !self.autopeer(AutopeerCandidate {
+                destination_hash: hash,
+                timebase: data.timebase as f64,
+                transfer_limit: Some(data.transfer_limit as f64),
+                sync_limit: Some(data.sync_limit as f64),
+                stamp_cost: Some(data.stamp_cost),
+                stamp_flexibility: Some(data.stamp_flex),
+                peering_cost: Some(data.peering_cost),
+                hops: Some(hops),
+            })
+        {
+            return false;
+        }
+        let Some(peer) = self.peers.get_mut(&hash) else {
+            return false;
+        };
+        peer.heard();
+        peer.peering_timebase = data.timebase as f64;
+        peer.stamp_cost = Some(data.stamp_cost);
+        peer.stamp_cost_flexibility = Some(data.stamp_flex);
+        peer.peering_cost = data.peering_cost;
+        peer.propagation_transfer_limit = Some(data.transfer_limit as f64);
+        peer.propagation_sync_limit = Some(data.sync_limit as f64);
+        true
+    }
+
     /// Add a peer from announce data.
     ///
     /// The peer is added only when autopeer is enabled, the router is below
@@ -1600,7 +1701,7 @@ impl LxmRouter {
         // Python LXMRouter.peer() (LXMRouter.py:1896-1901): a peering cost
         // above our accepted maximum refuses the peering — and breaks an
         // existing one — before any PoW could be attempted.
-        if peering_cost.unwrap_or(0) > self.config.ext.max_peering_cost {
+        if peering_cost.unwrap_or(0.0) > self.config.ext.max_peering_cost {
             if self.peers.contains_key(&destination_hash) {
                 self.unpeer(&destination_hash);
             }
@@ -1644,7 +1745,7 @@ impl LxmRouter {
     }
 
     /// Get a cached outbound stamp cost, or `None` if missing or expired.
-    pub fn get_stamp_cost(&self, destination_hash: &[u8; 16]) -> Option<u8> {
+    pub fn get_stamp_cost(&self, destination_hash: &[u8; 16]) -> Option<f64> {
         if self.storage_authoritative {
             let entry = self.storage.stamp_cost(destination_hash).ok().flatten()?;
             return (now_f64() - entry.recorded_at < STAMP_COST_EXPIRY as f64)
@@ -1659,7 +1760,7 @@ impl LxmRouter {
         }
     }
 
-    pub fn set_stamp_cost(&mut self, destination_hash: [u8; 16], cost: u8) {
+    pub fn set_stamp_cost(&mut self, destination_hash: [u8; 16], cost: f64) {
         let now = now_f64();
         if self.storage_authoritative {
             let _ = self.storage.upsert_stamp_cost(StoredStampCost {
@@ -1761,8 +1862,8 @@ impl LxmRouter {
         self.config.propagation_limit_kb = limit_kb;
     }
 
-    pub fn set_stamp_requirements(&mut self, cost: u8, flex: u8) {
-        self.config.propagation_stamp_cost = cost;
+    pub fn set_stamp_requirements(&mut self, cost: f64, flex: f64) {
+        self.config.propagation_stamp_cost = cost.max(PROPAGATION_COST_MIN);
         self.config.propagation_stamp_flex = flex;
     }
 
@@ -1779,7 +1880,7 @@ impl LxmRouter {
 
         let mut metadata = std::collections::HashMap::new();
         if let Some(ref name) = self.config.ext.name {
-            metadata.insert(0u8, name.as_bytes().to_vec());
+            metadata.insert(PN_META_NAME, name.as_bytes().to_vec());
         }
 
         let data = crate::handlers::PropagationNodeAnnounceData {
@@ -1802,7 +1903,7 @@ impl LxmRouter {
         &self,
         message_hash: &[u8; 32],
         stamp: &[u8; 32],
-        required_cost: u8,
+        required_cost: f64,
     ) -> bool {
         stamper::validate_stamp(
             message_hash,
@@ -1821,11 +1922,11 @@ impl LxmRouter {
         &self,
         message_id: &[u8; 32],
         stamp: &[u8],
-        required_cost: u8,
+        required_cost: f64,
         destination_hash: &[u8; 16],
     ) -> bool {
         let now = now_f64();
-        for ticket in self.ticket_store.all() {
+        for ticket in self.issued_tickets.all() {
             if &ticket.destination_hash != destination_hash || !ticket.is_valid(now) {
                 continue;
             }
@@ -1838,10 +1939,13 @@ impl LxmRouter {
             }
         }
 
-        let Ok(pow_stamp) = <&[u8; 32]>::try_from(stamp) else {
-            return false;
-        };
-        self.validate_stamp(message_id, pow_stamp, required_cost)
+        stamper::validated_value(
+            message_id,
+            stamp,
+            required_cost,
+            STAMP_WORKBLOCK_EXPAND_ROUNDS_LEGACY,
+        )
+        .is_some()
     }
 
     /// Called when a propagation transfer resource completes.
@@ -1899,10 +2003,7 @@ impl LxmRouter {
                         stamp_cost: peer.stamp_cost,
                         stamp_cost_flexibility: peer.stamp_cost_flexibility,
                         peering_cost: peer.peering_cost,
-                        peering_key: peer
-                            .peering_key
-                            .as_ref()
-                            .map(|(_, value)| u64::from(*value)),
+                        peering_key: peer.peering_key.as_ref().map(|(_, value)| *value),
                         rx_bytes: peer.rx_bytes,
                         tx_bytes: peer.tx_bytes,
                         offered: peer.offered,
@@ -2580,10 +2681,10 @@ pub struct PeerStats {
     pub sync_transfer_rate: f64,
     pub transfer_limit: Option<f64>,
     pub sync_limit: Option<f64>,
-    pub stamp_cost: Option<u8>,
-    pub stamp_cost_flexibility: Option<u8>,
-    pub peering_cost: u8,
-    pub peering_key: Option<u64>,
+    pub stamp_cost: Option<f64>,
+    pub stamp_cost_flexibility: Option<f64>,
+    pub peering_cost: f64,
+    pub peering_key: Option<f64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub offered: u64,
@@ -2599,10 +2700,10 @@ pub struct NodeStats {
     pub delivery_limit: usize,
     pub propagation_limit: usize,
     pub sync_limit: usize,
-    pub stamp_cost: u8,
-    pub stamp_flex: u8,
-    pub peering_cost: u8,
-    pub max_peering_cost: u8,
+    pub stamp_cost: f64,
+    pub stamp_flex: f64,
+    pub peering_cost: f64,
+    pub max_peering_cost: f64,
     pub autopeer_maxdepth: usize,
     pub from_static_only: bool,
     pub message_count: usize,
@@ -2719,7 +2820,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deferred-restart.sqlite");
         let mut message = durable_outbound_message(DeliveryMethod::Direct);
-        message.stamp_cost = Some(0);
+        message.stamp_cost = Some(0.0);
         {
             let storage = spawn_sqlite_storage_actor(path.clone()).unwrap();
             let mut router =
@@ -2775,7 +2876,8 @@ mod tests {
             let mut router =
                 LxmRouter::with_shared_storage_backend(RouterConfig::default(), storage);
             router.remember_ticket(destination, token, now_f64() + 3_600.0);
-            router.set_stamp_cost(destination, 12);
+            router.set_stamp_cost(destination, 12.25);
+            router.generate_ticket(destination, None);
             assert!(router.ticket_store.all().is_empty());
             assert!(router.outbound_stamp_costs.is_empty());
         }
@@ -2783,7 +2885,12 @@ mod tests {
         let storage = spawn_sqlite_storage_actor(path).unwrap();
         let router = LxmRouter::with_shared_storage_backend(RouterConfig::default(), storage);
         assert_eq!(router.get_outbound_ticket(&destination), Some(token));
-        assert_eq!(router.get_stamp_cost(&destination), Some(12));
+        assert_eq!(router.get_stamp_cost(&destination), Some(12.25));
+        assert_eq!(router.get_inbound_tickets().len(), 1);
+        let issued = router.get_inbound_tickets()[0].token;
+        let mid = [0x88; 32];
+        let stamp = rns_crypto::sha::truncated_hash(&[issued.as_slice(), &mid].concat());
+        assert!(router.validate_stamp_with_tickets(&mid, &stamp, 12.25, &destination));
     }
 
     fn direct_policy_message() -> LxMessage {
@@ -2845,7 +2952,7 @@ mod tests {
                     [byte + 10; 32],
                     [byte + 20; 16],
                     i64::from(byte),
-                    u16::from(byte),
+                    f64::from(byte),
                     vec![byte],
                     false,
                 ))
@@ -2869,7 +2976,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .stamp_value,
-            3
+            3.0
         );
         assert!(
             router
@@ -2950,8 +3057,8 @@ mod tests {
         let config = RouterConfig::default();
         assert!(config.autopeer);
         assert_eq!(config.ext.autopeer_maxdepth, 4);
-        assert_eq!(config.ext.propagation_cost_min, 13);
-        assert_eq!(config.ext.max_peering_cost, 26);
+        assert_eq!(config.ext.propagation_cost_min, 13.0);
+        assert_eq!(config.ext.max_peering_cost, 31.5);
         assert!(config.ext.processing_outbound);
         assert!(config.ext.defer_stamp_generation);
         assert!(config.ext.processing_limit.is_none());
@@ -3266,8 +3373,8 @@ mod tests {
 
         assert!(router.get_stamp_cost(&dest).is_none());
 
-        router.set_stamp_cost(dest, 12);
-        assert_eq!(router.get_stamp_cost(&dest), Some(12));
+        router.set_stamp_cost(dest, 12.0);
+        assert_eq!(router.get_stamp_cost(&dest), Some(12.0));
     }
 
     #[test]
@@ -3276,7 +3383,7 @@ mod tests {
         let mut router = LxmRouter::new(RouterConfig::default());
         let dest = [0xAA; 16];
         router.remember_ticket(dest, [0x42; 16], now_f64() + 60.0);
-        router.set_stamp_cost(dest, 16);
+        router.set_stamp_cost(dest, 16.0);
 
         let mut msg = LxMessage::new(dest, [0xBB; 16], "ticket", "stamp", DeliveryMethod::Direct);
         msg.sign(&key).unwrap();
@@ -3287,6 +3394,9 @@ mod tests {
         let queued = &router.pending_outbound[0];
         assert_eq!(queued.stamp.as_ref().map(Vec::len), Some(TICKET_LENGTH));
         assert_eq!(queued.stamp_value, Some(COST_TICKET));
+        let id = queued.hash.unwrap();
+        assert_eq!(router.get_outbound_lxm_stamp_cost(&id), None);
+        assert_eq!(router.get_outbound_lxm_propagation_stamp_cost(&id), None);
     }
 
     #[tokio::test]
@@ -3294,7 +3404,7 @@ mod tests {
         let key = rns_crypto::ed25519::Ed25519PrivateKey::generate();
         let mut router = LxmRouter::new(RouterConfig::default());
         let dest = [0xAA; 16];
-        router.set_stamp_cost(dest, 1);
+        router.set_stamp_cost(dest, 1.0);
 
         let mut msg = LxMessage::new(dest, [0xBB; 16], "defer", "stamp", DeliveryMethod::Direct);
         msg.sign(&key).unwrap();
@@ -3316,7 +3426,7 @@ mod tests {
         assert_eq!(router.pending_outbound.len(), 1);
         let queued = &router.pending_outbound[0];
         assert_eq!(queued.stamp.as_ref().map(Vec::len), Some(32));
-        assert!(queued.stamp_value.unwrap_or(0) >= 1);
+        assert!(queued.stamp_value.unwrap_or(0.0) >= 1.0);
     }
 
     /// Production shape: the manager tick runs on `spawn_blocking`, where
@@ -3332,7 +3442,7 @@ mod tests {
             "handle captured at construction"
         );
         let dest = [0xAA; 16];
-        router.set_stamp_cost(dest, 1);
+        router.set_stamp_cost(dest, 1.0);
 
         let mut msg = LxMessage::new(
             dest,
@@ -3381,7 +3491,7 @@ mod tests {
         let mut router = LxmRouter::new(RouterConfig::default());
         let mut msg = LxMessage::new([0xAA; 16], [0xBB; 16], "d", "s", DeliveryMethod::Direct);
         msg.sign(&key).unwrap();
-        msg.stamp_cost = Some(1);
+        msg.stamp_cost = Some(1.0);
         let id = msg.message_id.unwrap();
 
         assert!(router.defer_stamp(msg).is_none());
@@ -3393,7 +3503,7 @@ mod tests {
         let key = rns_crypto::ed25519::Ed25519PrivateKey::generate();
         let mut router = LxmRouter::new(RouterConfig::default());
         let dest = [0xAA; 16];
-        router.set_stamp_cost(dest, 8);
+        router.set_stamp_cost(dest, 8.0);
 
         let mut msg = LxMessage::new(dest, [0xBB; 16], "cancel", "stamp", DeliveryMethod::Direct);
         msg.sign(&key).unwrap();
@@ -3443,31 +3553,32 @@ mod tests {
         assert!(router.get_inbound_tickets().is_empty());
 
         let token = router.generate_ticket(dest, None);
-        assert_eq!(router.get_outbound_ticket(&dest), Some(token));
-        assert!(router.get_outbound_ticket_expiry(&dest).unwrap() > now_f64());
+        assert_eq!(router.generate_ticket(dest, None), token);
+        assert!(router.get_outbound_ticket(&dest).is_none());
+        assert!(router.get_outbound_ticket_expiry(&dest).is_none());
         assert_eq!(router.get_inbound_tickets().len(), 1);
 
         // remember_ticket adds another entry for the same dest.
         router.remember_ticket(dest, [0x55; 16], now_f64() + 1000.0);
-        assert_eq!(router.get_inbound_tickets().len(), 2);
+        assert_eq!(router.get_inbound_tickets().len(), 1);
+        assert_eq!(router.get_outbound_ticket(&dest), Some([0x55; 16]));
     }
 
     #[test]
     fn test_validate_stamp_checks_all_tickets() {
         let mut router = LxmRouter::new(RouterConfig::default());
         let dest = [0xAA; 16];
-        let expires = now_f64() + 1000.0;
-        router.remember_ticket(dest, [0x01; 16], expires);
-        router.remember_ticket(dest, [0x02; 16], expires);
+        router.generate_ticket(dest, Some(1000));
+        let second = router.generate_ticket(dest, Some(1000));
 
         // Stamp derived from the SECOND ticket must still validate.
         let message_id = [0x33u8; 32];
         let mut material = Vec::with_capacity(16 + 32);
-        material.extend_from_slice(&[0x02; 16]);
+        material.extend_from_slice(&second);
         material.extend_from_slice(&message_id);
         let stamp = rns_crypto::sha::truncated_hash(&material);
 
-        assert!(router.validate_stamp_with_tickets(&message_id, stamp.as_ref(), 16, &dest));
+        assert!(router.validate_stamp_with_tickets(&message_id, stamp.as_ref(), 16.0, &dest));
     }
 
     #[test]
@@ -3575,9 +3686,9 @@ mod tests {
         let router = LxmRouter::new(RouterConfig::default());
         let msg_id = rns_crypto::sha::sha256(b"test message");
         let stamp =
-            stamper::generate_stamp_limited(&msg_id, 4, STAMP_WORKBLOCK_EXPAND_ROUNDS, 1_000_000);
+            stamper::generate_stamp_limited(&msg_id, 4.0, STAMP_WORKBLOCK_EXPAND_ROUNDS, 1_000_000);
         if let Some(stamp) = stamp {
-            assert!(router.validate_stamp(&msg_id, &stamp, 4));
+            assert!(router.validate_stamp(&msg_id, &stamp, 4.0));
         }
     }
 
@@ -3840,7 +3951,7 @@ mod tests {
         assert!(router.process_outbound().is_empty());
 
         let pn_data = crate::handlers::get_propagation_node_app_data(
-            &crate::handlers::PropagationNodeAnnounceData::new(true, 256, 10240, 16, 3, 18),
+            &crate::handlers::PropagationNodeAnnounceData::new(true, 256, 10240, 16.0, 3.0, 18.0),
         );
         assert_eq!(
             router.trigger_outbound_for_propagation_node_announce(node, &pn_data),
@@ -4148,9 +4259,9 @@ mod tests {
             timebase: 1000.0,
             transfer_limit: Some(256.0),
             sync_limit: Some(10240.0),
-            stamp_cost: Some(16),
-            stamp_flexibility: Some(3),
-            peering_cost: Some(18),
+            stamp_cost: Some(16.0),
+            stamp_flexibility: Some(3.0),
+            peering_cost: Some(18.0),
             hops: Some(2),
         }));
         assert_eq!(router.peers.len(), 1);
@@ -4185,19 +4296,19 @@ mod tests {
         let mut router = LxmRouter::new(RouterConfig::default());
         let max = router.config.ext.max_peering_cost;
 
-        let candidate = |cost: Option<u8>| AutopeerCandidate {
+        let candidate = |cost: Option<f64>| AutopeerCandidate {
             destination_hash: [0xAA; 16],
             timebase: 1000.0,
             transfer_limit: Some(256.0),
             sync_limit: None,
-            stamp_cost: Some(16),
-            stamp_flexibility: Some(3),
+            stamp_cost: Some(16.0),
+            stamp_flexibility: Some(3.0),
             peering_cost: cost,
             hops: Some(2),
         };
 
         // Over-cost announce: refused outright.
-        assert!(!router.autopeer(candidate(Some(max + 1))));
+        assert!(!router.autopeer(candidate(Some(max + 1.0))));
         assert!(router.peers.is_empty());
 
         // At-cost announce: accepted.
@@ -4205,7 +4316,7 @@ mod tests {
         assert_eq!(router.peers.len(), 1);
 
         // Existing peer raising its cost beyond the cap: peering breaks.
-        assert!(!router.autopeer(candidate(Some(max + 1))));
+        assert!(!router.autopeer(candidate(Some(max + 1.0))));
         assert!(router.peers.is_empty(), "over-cost announce must unpeer");
     }
 

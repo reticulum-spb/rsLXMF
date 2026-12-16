@@ -17,13 +17,13 @@ pub struct DaemonConfig {
     pub node_name: Option<String>,
     pub announce_at_start: bool,
     pub announce_interval: Option<u64>,
-    pub stamp_cost: Option<u8>,
+    pub stamp_cost: Option<f64>,
     pub propagation_enabled: bool,
     pub outbound_propagation_node: Option<String>,
-    pub propagation_stamp_cost: u8,
-    pub propagation_stamp_flex: u8,
-    pub peering_cost: u8,
-    pub max_peering_cost: u8,
+    pub propagation_stamp_cost: f64,
+    pub propagation_stamp_flex: f64,
+    pub peering_cost: f64,
+    pub max_peering_cost: f64,
     pub max_peers: usize,
     pub autopeer: bool,
     pub autopeer_maxdepth: usize,
@@ -59,7 +59,7 @@ impl Default for DaemonConfig {
             node_name: None,
             announce_at_start: false,
             announce_interval: None,
-            stamp_cost: None,
+            stamp_cost: Some(12.0),
             propagation_enabled: false,
             outbound_propagation_node: None,
             propagation_stamp_cost: PROPAGATION_COST,
@@ -85,7 +85,7 @@ impl Default for DaemonConfig {
             vacuum_interval: 3600,
             vacuum_pages: 128,
             from_static_only: false,
-            delivery_transfer_max_accepted_size: DELIVERY_LIMIT,
+            delivery_transfer_max_accepted_size: 1,
         }
     }
 }
@@ -122,20 +122,31 @@ impl DaemonConfig {
             node_name: config.propagation.node_name.clone(),
             announce_at_start: config.lxmf.announce_at_start,
             announce_interval: minutes_to_seconds(config.lxmf.announce_interval),
-            stamp_cost: config.lxmf.stamp_cost,
+            stamp_cost: config.lxmf.stamp_cost.map(|v| v.max(1.0)),
             propagation_enabled: config.propagation.enable_node,
             outbound_propagation_node: config.propagation.outbound_node.clone(),
-            propagation_stamp_cost: config.propagation.propagation_stamp_cost_target,
-            propagation_stamp_flex: config.propagation.propagation_stamp_cost_flexibility,
-            peering_cost: config.propagation.peering_cost,
-            max_peering_cost: config.propagation.remote_peering_cost_max,
+            propagation_stamp_cost: config
+                .propagation
+                .propagation_stamp_cost_target
+                .max(PROPAGATION_COST_MIN),
+            propagation_stamp_flex: config
+                .propagation
+                .propagation_stamp_cost_flexibility
+                .max(0.0),
+            peering_cost: config.propagation.peering_cost.max(0.0),
+            max_peering_cost: config.propagation.remote_peering_cost_max.max(0.0),
             max_peers: config.propagation.max_peers,
             autopeer: config.propagation.autopeer,
             autopeer_maxdepth: config.propagation.autopeer_maxdepth,
             propagation_limit_kb: kb_to_usize_ceil(
                 config.propagation.propagation_message_max_accepted_size,
             ),
-            sync_limit_kb: kb_to_usize_ceil(config.propagation.propagation_sync_max_accepted_size),
+            sync_limit_kb: kb_to_usize_ceil(
+                config
+                    .propagation
+                    .propagation_sync_max_accepted_size
+                    .max(config.propagation.propagation_message_max_accepted_size),
+            ),
             on_inbound_command: config.lxmf.on_inbound.clone(),
             node_announce_at_start: config.propagation.announce_at_start,
             node_announce_interval: minutes_to_seconds(config.propagation.announce_interval),
@@ -246,7 +257,7 @@ mod tests {
         let runtime = DaemonConfig::from_config(&config);
         assert_eq!(runtime.announce_interval, Some(600));
         assert_eq!(runtime.node_announce_interval, Some(1200));
-        assert_eq!(runtime.stamp_cost, Some(7));
+        assert_eq!(runtime.stamp_cost, Some(7.0));
         assert!(runtime.propagation_enabled);
         assert_eq!(runtime.message_storage_limit, Some(2_500_000));
         assert_eq!(

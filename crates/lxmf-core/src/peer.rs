@@ -11,9 +11,9 @@ type StoredPeer = (
     Vec<u8>,
     f64,
     u32,
-    u8,
-    Option<u8>,
-    Option<u8>,
+    f64,
+    Option<f64>,
+    Option<f64>,
     bool,
     bool,
     Vec<Vec<u8>>,
@@ -30,12 +30,12 @@ pub struct LxmPeer {
     unhandled_count_cached: bool,
     pub unreachable_count: u32,
     pub autopeered: bool,
-    pub stamp_cost: Option<u8>,
-    pub stamp_cost_flexibility: Option<u8>,
+    pub stamp_cost: Option<f64>,
+    pub stamp_cost_flexibility: Option<f64>,
     /// Peering cost used for outbound peering-key generation.
-    pub peering_cost: u8,
+    pub peering_cost: f64,
     /// Generated peering key `(stamp, value)`. `None` until [`LxmPeer::generate_peering_key`] succeeds.
-    pub peering_key: Option<([u8; 32], u32)>,
+    pub peering_key: Option<([u8; 32], f64)>,
     /// Per-transfer propagation limit in KB.
     pub propagation_transfer_limit: Option<f64>,
     /// Per-sync propagation limit in KB.
@@ -115,9 +115,9 @@ impl LxmPeer {
         timebase: f64,
         transfer_limit: Option<f64>,
         sync_limit: Option<f64>,
-        stamp_cost: Option<u8>,
-        stamp_flexibility: Option<u8>,
-        peering_cost: Option<u8>,
+        stamp_cost: Option<f64>,
+        stamp_flexibility: Option<f64>,
+        peering_cost: Option<f64>,
     ) -> Self {
         let mut peer = Self::new(destination_hash);
         peer.peering_timebase = timebase;
@@ -132,12 +132,12 @@ impl LxmPeer {
 
     /// Effective minimum stamp cost this peer will accept, using the peer's
     /// announced flexibility when known (Python `LXMPeer.sync`: cost - flex).
-    pub fn minimum_accepted_stamp_cost(&self) -> u8 {
+    pub fn minimum_accepted_stamp_cost(&self) -> f64 {
         match self.stamp_cost {
             Some(cost) => {
-                cost.saturating_sub(self.stamp_cost_flexibility.unwrap_or(PROPAGATION_COST_FLEX))
+                (cost - self.stamp_cost_flexibility.unwrap_or(PROPAGATION_COST_FLEX)).max(0.0)
             }
-            None => 0,
+            None => 0.0,
         }
     }
 
@@ -264,14 +264,14 @@ impl LxmPeer {
     /// Whether the peering key has been generated and meets [`Self::peering_cost`].
     pub fn peering_key_ready(&self) -> bool {
         if let Some((_, value)) = self.peering_key {
-            value >= self.peering_cost as u32
+            value >= self.peering_cost
         } else {
             false
         }
     }
 
-    /// Peering-key value (leading zero bits), if generated.
-    pub fn peering_key_value(&self) -> Option<u32> {
+    /// Fractional peering-key value, if generated.
+    pub fn peering_key_value(&self) -> Option<f64> {
         self.peering_key.map(|(_, value)| value)
     }
 
@@ -286,13 +286,15 @@ impl LxmPeer {
         peer_identity_hash: &[u8; 16],
         our_identity_hash: &[u8; 16],
     ) -> bool {
-        if self.peering_key.is_some() {
-            return true;
-        }
-
         let mut key_material = Vec::with_capacity(32);
         key_material.extend_from_slice(peer_identity_hash);
         key_material.extend_from_slice(our_identity_hash);
+        if let Some((key, _)) = self.peering_key
+            && crate::stamper::stamp_valid(&key, self.peering_cost, &key_material)
+        {
+            return true;
+        }
+        self.peering_key = None;
 
         // Bounded search (stamper::stamp_iteration_cap): an announce-supplied
         // hostile peering_cost can no longer pin this thread forever.
@@ -460,21 +462,21 @@ mod tests {
     #[test]
     fn test_minimum_stamp_cost() {
         let mut peer = LxmPeer::new([0; 16]);
-        assert_eq!(peer.minimum_accepted_stamp_cost(), 0);
+        assert_eq!(peer.minimum_accepted_stamp_cost(), 0.0);
 
-        peer.stamp_cost = Some(16);
-        assert_eq!(peer.minimum_accepted_stamp_cost(), 13);
+        peer.stamp_cost = Some(16.0);
+        assert_eq!(peer.minimum_accepted_stamp_cost(), 13.0);
 
         // cost < flex must saturate at 0.
-        peer.stamp_cost = Some(2);
-        assert_eq!(peer.minimum_accepted_stamp_cost(), 0);
+        peer.stamp_cost = Some(2.0);
+        assert_eq!(peer.minimum_accepted_stamp_cost(), 0.0);
 
         // Announced flexibility overrides the default.
-        peer.stamp_cost = Some(16);
-        peer.stamp_cost_flexibility = Some(5);
-        assert_eq!(peer.minimum_accepted_stamp_cost(), 11);
-        peer.stamp_cost_flexibility = Some(0);
-        assert_eq!(peer.minimum_accepted_stamp_cost(), 16);
+        peer.stamp_cost = Some(16.0);
+        peer.stamp_cost_flexibility = Some(5.0);
+        assert_eq!(peer.minimum_accepted_stamp_cost(), 11.0);
+        peer.stamp_cost_flexibility = Some(0.0);
+        assert_eq!(peer.minimum_accepted_stamp_cost(), 16.0);
     }
 
     /// T0-4: an absurd announce-supplied peering cost must fail the bounded
@@ -482,11 +484,11 @@ mod tests {
     #[test]
     fn test_generate_peering_key_capped() {
         let mut peer = LxmPeer::new([0xAA; 16]);
-        peer.peering_cost = 255;
+        peer.peering_cost = 255.0;
         assert!(!peer.generate_peering_key(&[0xBB; 16], &[0xCC; 16]));
         assert!(peer.peering_key.is_none());
 
-        peer.peering_cost = 4;
+        peer.peering_cost = 4.0;
         assert!(peer.generate_peering_key(&[0xBB; 16], &[0xCC; 16]));
         assert!(peer.peering_key.is_some());
     }
@@ -565,16 +567,16 @@ mod tests {
             1000.0,
             Some(256.0),
             Some(10240.0),
-            Some(16),
-            Some(3),
-            Some(18),
+            Some(16.0),
+            Some(3.0),
+            Some(18.0),
         );
         assert_eq!(peer.peering_timebase, 1000.0);
         assert_eq!(peer.propagation_transfer_limit, Some(256.0));
         assert_eq!(peer.propagation_sync_limit, Some(10240.0));
-        assert_eq!(peer.stamp_cost, Some(16));
-        assert_eq!(peer.stamp_cost_flexibility, Some(3));
-        assert_eq!(peer.peering_cost, 18);
+        assert_eq!(peer.stamp_cost, Some(16.0));
+        assert_eq!(peer.stamp_cost_flexibility, Some(3.0));
+        assert_eq!(peer.peering_cost, 18.0);
         assert!(peer.autopeered);
     }
 
@@ -593,10 +595,10 @@ mod tests {
         let mut peer = LxmPeer::new([0; 16]);
         assert!(!peer.stamp_costs_known());
 
-        peer.stamp_cost = Some(16);
+        peer.stamp_cost = Some(16.0);
         assert!(!peer.stamp_costs_known());
 
-        peer.stamp_cost_flexibility = Some(3);
+        peer.stamp_cost_flexibility = Some(3.0);
         assert!(peer.stamp_costs_known());
     }
 

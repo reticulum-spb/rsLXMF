@@ -50,9 +50,9 @@ pub enum CompressionSupport {
 
 /// Parsed propagation-node announce data.
 ///
-/// Wire layout is a 7-element msgpack array:
+/// Wire layout is a 8-element msgpack array:
 /// `[false, timebase, node_state, transfer_limit_kb, sync_limit_kb,
-/// [stamp_cost, stamp_flex, peering_cost], metadata]`.
+/// [stamp_cost, stamp_flex, peering_cost], metadata, fractional_costs]`.
 ///
 /// Python reference: LXMRouter.py:306-318.
 #[derive(Debug, Clone)]
@@ -67,9 +67,9 @@ pub struct PropagationNodeAnnounceData {
     pub transfer_limit: u64,
     /// Per-sync limit in kilobytes.
     pub sync_limit: u64,
-    pub stamp_cost: u8,
-    pub stamp_flex: u8,
-    pub peering_cost: u8,
+    pub stamp_cost: f64,
+    pub stamp_flex: f64,
+    pub peering_cost: f64,
     pub metadata: HashMap<u8, Vec<u8>>,
 }
 
@@ -78,9 +78,9 @@ impl PropagationNodeAnnounceData {
         node_state: bool,
         transfer_limit: u64,
         sync_limit: u64,
-        stamp_cost: u8,
-        stamp_flex: u8,
-        peering_cost: u8,
+        stamp_cost: f64,
+        stamp_flex: f64,
+        peering_cost: f64,
     ) -> Self {
         Self {
             legacy: false,
@@ -109,19 +109,26 @@ impl PropagationNodeAnnounceData {
 pub fn get_propagation_node_app_data(data: &PropagationNodeAnnounceData) -> Vec<u8> {
     use rmpv::Value;
 
-    let stamp_costs = Value::Array(vec![
-        Value::from(data.stamp_cost as u64),
-        Value::from(data.stamp_flex as u64),
-        Value::from(data.peering_cost as u64),
-    ]);
-
-    let metadata = {
-        let mut map = Vec::new();
-        for (k, v) in &data.metadata {
-            map.push((Value::from(*k as u64), Value::Binary(v.clone())));
+    let costs = [data.stamp_cost, data.stamp_flex, data.peering_cost];
+    let stamp_costs = Value::Array(costs.map(|v| Value::from(v.ceil() as u64)).into());
+    let mut map = Vec::new();
+    for (key, default) in [
+        (PN_META_IMPL_NAME, "lxmd-rs"),
+        (PN_META_VERSION, env!("CARGO_PKG_VERSION")),
+    ] {
+        let text = data
+            .metadata
+            .get(&key)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or(default);
+        map.push((Value::from(key), Value::from(text)));
+    }
+    for (&key, value) in &data.metadata {
+        if !matches!(key, PN_META_IMPL_NAME | PN_META_VERSION) {
+            map.push((Value::from(key), Value::Binary(value.clone())));
         }
-        Value::Map(map)
-    };
+    }
+    let metadata = Value::Map(map);
 
     let announce_data = Value::Array(vec![
         Value::Boolean(false),
@@ -131,18 +138,14 @@ pub fn get_propagation_node_app_data(data: &PropagationNodeAnnounceData) -> Vec<
         Value::from(data.sync_limit),
         stamp_costs,
         metadata,
+        Value::Array(costs.map(Value::F64).into()),
     ]);
 
     crate::encode_value(&announce_data)
 }
 
-/// Parse propagation-node announce data. Returns `None` if the data is
-/// malformed (not msgpack, not an array, fewer than 7 elements, or any
-/// element of the wrong type) — same rejection criteria as Python's
-/// `pn_announce_data_is_valid` at `LXMF.py:172-198`. The validator and
-/// the parser used to be two separate functions; the validator was
-/// dropped because it duplicated this function's checks and every
-/// in-tree caller called both back-to-back.
+/// Validate both the integer and optional fractional triples before using
+/// the advertised prices. LXMF 1.3.2 requires implementation and version metadata.
 pub fn parse_pn_announce_data(data: &[u8]) -> Option<PropagationNodeAnnounceData> {
     let value: rmpv::Value = rmpv::decode::read_value(&mut &data[..]).ok()?;
     let arr = value.as_array()?;
@@ -150,45 +153,38 @@ pub fn parse_pn_announce_data(data: &[u8]) -> Option<PropagationNodeAnnounceData
         return None;
     }
 
-    let timebase = arr[1]
-        .as_i64()
-        .or_else(|| arr[1].as_u64().map(|u| u as i64))
-        .or_else(|| arr[1].as_f64().map(|f| f as i64))?;
-    let node_state = arr[2].as_bool()?;
-    let transfer_limit = arr[3]
-        .as_u64()
-        .or_else(|| arr[3].as_i64().map(|i| i as u64))
-        .or_else(|| arr[3].as_f64().map(|f| f as u64))?;
-    let sync_limit = arr[4]
-        .as_u64()
-        .or_else(|| arr[4].as_i64().map(|i| i as u64))
-        .or_else(|| arr[4].as_f64().map(|f| f as u64))?;
+    let timebase = number(&arr[1])? as i64;
+    let node_state = arr[2].as_bool().or_else(|| match number(&arr[2])? {
+        0.0 => Some(false),
+        1.0 => Some(true),
+        _ => None,
+    })?;
+    let transfer_limit = number(&arr[3])?.max(0.0) as u64;
+    let sync_limit = number(&arr[4])?.max(0.0) as u64;
 
-    let costs = arr[5].as_array()?;
-    if costs.len() < 3 {
-        return None;
-    }
-    let stamp_cost = costs[0]
-        .as_u64()
-        .or_else(|| costs[0].as_i64().map(|i| i as u64))? as u8;
-    let stamp_flex = costs[1]
-        .as_u64()
-        .or_else(|| costs[1].as_i64().map(|i| i as u64))? as u8;
-    let peering_cost = costs[2]
-        .as_u64()
-        .or_else(|| costs[2].as_i64().map(|i| i as u64))? as u8;
-
+    let parse_costs = |value: &rmpv::Value| {
+        let costs = value.as_array()?;
+        Some([
+            number(costs.first()?)?,
+            number(costs.get(1)?)?,
+            number(costs.get(2)?)?,
+        ])
+    };
+    let legacy = parse_costs(&arr[5])?;
+    let [stamp_cost, stamp_flex, peering_cost] = match arr.get(7) {
+        Some(costs) => parse_costs(costs)?,
+        None => legacy,
+    };
     let mut metadata = HashMap::new();
-    if let Some(map) = arr[6].as_map() {
-        for (k, v) in map {
-            if let (Some(key), Some(val)) = (
-                k.as_u64().map(|u| u as u8),
-                v.as_slice().map(|s| s.to_vec()),
-            ) {
-                metadata.insert(key, val);
-            }
+    for (k, v) in arr[6].as_map()? {
+        if let Some(key) = k.as_u64().and_then(|u| u8::try_from(u).ok())
+            && let Some(val) = v.as_slice().or_else(|| v.as_str().map(str::as_bytes))
+        {
+            metadata.insert(key, val.to_vec());
         }
     }
+    metadata.get(&PN_META_IMPL_NAME)?;
+    metadata.get(&PN_META_VERSION)?;
 
     Some(PropagationNodeAnnounceData {
         legacy: false,
@@ -206,18 +202,16 @@ pub fn parse_pn_announce_data(data: &[u8]) -> Option<PropagationNodeAnnounceData
 /// Extract stamp cost from propagation-node announce data.
 ///
 /// Python reference: `pn_stamp_cost_from_app_data` — LXMF.py:163-170.
-pub fn pn_stamp_cost_from_app_data(data: &[u8]) -> Option<u8> {
+pub fn pn_stamp_cost_from_app_data(data: &[u8]) -> Option<f64> {
     parse_pn_announce_data(data).map(|p| p.stamp_cost)
 }
 
-/// Encode delivery-announce `app_data` as msgpack
-/// `[display_name, stamp_cost, supported_functionality]` where the feature
-/// list advertises [`SF_COMPRESSION`](crate::constants::SF_COMPRESSION).
-///
-/// `stamp_cost` must be in `1..=254`; out-of-range or `None` values are encoded as nil.
-///
-/// Python reference: `get_announce_app_data` — LXMRouter.py:985-1001 (1.0.1).
-pub fn get_announce_app_data(display_name: Option<&str>, stamp_cost: Option<u8>) -> Vec<u8> {
+fn number(value: &rmpv::Value) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite())
+}
+
+/// LXMF 1.3.2 advertises both the integer ceiling and the quantized cost.
+pub fn get_announce_app_data(display_name: Option<&str>, stamp_cost: Option<f64>) -> Vec<u8> {
     use rmpv::Value;
 
     let name_val = match display_name {
@@ -225,15 +219,20 @@ pub fn get_announce_app_data(display_name: Option<&str>, stamp_cost: Option<u8>)
         None => Value::Nil,
     };
 
-    let cost_val = match stamp_cost {
-        Some(cost) if cost > 0 && cost < 255 => Value::from(cost as u64),
-        _ => Value::Nil,
-    };
+    let cost = stamp_cost
+        .filter(|c| (1.0..100.0).contains(c))
+        .map(crate::stamper::quantize_cost);
+    let cost_val = cost.map_or(Value::Nil, |c| Value::from(c.ceil() as u64));
 
     let supported_functionality =
         Value::Array(vec![Value::from(crate::constants::SF_COMPRESSION as u64)]);
 
-    let peer_data = Value::Array(vec![name_val, cost_val, supported_functionality]);
+    let peer_data = Value::Array(vec![
+        name_val,
+        cost_val,
+        supported_functionality,
+        cost.map_or(Value::Nil, Value::F64),
+    ]);
 
     crate::encode_value(&peer_data)
 }
@@ -242,19 +241,31 @@ pub fn get_announce_app_data(display_name: Option<&str>, stamp_cost: Option<u8>)
 ///
 /// Accepts both Python LXMF <=0.9.8's 2-element form and the 3-element
 /// feature-list form emitted from 1.0.1 (and extended peers).
-pub fn parse_announce_app_data(data: &[u8]) -> Option<(Option<String>, Option<u8>)> {
+pub fn parse_announce_app_data(data: &[u8]) -> Option<(Option<String>, Option<f64>)> {
+    if !matches!(data.first()?, 0x90..=0x9f | 0xdc) {
+        return Some((
+            Some(
+                std::str::from_utf8(data)
+                    .ok()?
+                    .replace('\0', "")
+                    .trim()
+                    .to_owned(),
+            ),
+            None,
+        ));
+    }
     let value: rmpv::Value = rmpv::decode::read_value(&mut &data[..]).ok()?;
     let arr = value.as_array()?;
-    if arr.len() < 2 {
-        return None;
-    }
-
-    let display_name = arr[0]
+    let display_name = arr
+        .first()?
         .as_slice()
         .and_then(|b| String::from_utf8(b.to_vec()).ok())
         .map(|name| name.replace('\0', "").trim().to_string());
 
-    let stamp_cost = arr[1].as_u64().map(|c| c as u8);
+    let stamp_cost = arr
+        .get(3)
+        .and_then(number)
+        .or_else(|| arr.get(1).and_then(number));
 
     Some((display_name, stamp_cost))
 }
@@ -269,7 +280,7 @@ pub fn display_name_from_app_data(data: &[u8]) -> Option<String> {
 /// Extract just the stamp cost from delivery-announce `app_data`.
 ///
 /// Python reference: `stamp_cost_from_app_data` — LXMF.py:145-152.
-pub fn stamp_cost_from_app_data(data: &[u8]) -> Option<u8> {
+pub fn stamp_cost_from_app_data(data: &[u8]) -> Option<f64> {
     parse_announce_app_data(data).and_then(|(_, cost)| cost)
 }
 
@@ -361,6 +372,7 @@ pub enum ControlResult {
 pub struct PropagationRequestHandler {
     pub local_identity_hash: [u8; 16],
     pub control_allowed: Vec<[u8; 16]>,
+    pub allowed_clients: Option<std::collections::HashSet<[u8; 16]>>,
     /// When true, only peers in [`static_peers`](Self::static_peers) may submit offers.
     pub from_static_only: bool,
     pub static_peers: std::collections::HashSet<[u8; 16]>,
@@ -374,6 +386,7 @@ impl PropagationRequestHandler {
         Self {
             local_identity_hash: identity_hash,
             control_allowed: vec![identity_hash],
+            allowed_clients: None,
             from_static_only: false,
             static_peers: std::collections::HashSet::new(),
             throttled_peers: HashMap::new(),
@@ -415,7 +428,14 @@ impl PropagationRequestHandler {
     ) -> Vec<u8> {
         let identity_known = remote_identity_hash.is_some();
 
-        let is_throttled = remote_identity_hash
+        let peer_hash = remote_identity_hash.map(|id| {
+            rns_identity::destination::Destination::hash_from_name_and_identity(
+                "lxmf.propagation",
+                Some(id),
+            )
+        });
+        let is_throttled = peer_hash
+            .as_ref()
             .map(|h| {
                 self.throttled_peers
                     .get(h)
@@ -425,14 +445,15 @@ impl PropagationRequestHandler {
             .unwrap_or(false);
 
         let access_allowed = if self.from_static_only {
-            remote_identity_hash
+            peer_hash
+                .as_ref()
                 .map(|h| self.static_peers.contains(h))
                 .unwrap_or(false)
         } else {
             true
         };
 
-        let peer_hash = remote_identity_hash.copied().unwrap_or([0u8; 16]);
+        let peer_hash = peer_hash.unwrap_or([0u8; 16]);
 
         node.handle_offer_request(
             request_data,
@@ -462,7 +483,7 @@ impl PropagationRequestHandler {
         use crate::propagation_node::GetRequestAction;
         use rmpv::Value;
 
-        let _identity_hash = match remote_identity_hash {
+        let identity_hash = match remote_identity_hash {
             Some(h) => h,
             None => {
                 let error = Value::from(PeerError::NoIdentity as u64);
@@ -470,6 +491,15 @@ impl PropagationRequestHandler {
             }
         };
 
+        if self
+            .allowed_clients
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(identity_hash))
+        {
+            return GetRequestAction::Respond(crate::encode_value(&Value::from(
+                PeerError::NoAccess as u64,
+            )));
+        }
         node.handle_get_request(request_data, client_dest_hash)
     }
 
@@ -689,7 +719,10 @@ mod tests {
             Value::F64(10240.0),
             Value::F64(10240.0),
             Value::Array(vec![Value::from(16), Value::from(3), Value::from(18)]),
-            Value::Map(vec![]),
+            Value::Map(vec![
+                (Value::from(PN_META_IMPL_NAME), Value::from("lxmd")),
+                (Value::from(PN_META_VERSION), Value::from("1.3.2")),
+            ]),
         ]);
         let mut packed = Vec::new();
         rmpv::encode::write_value(&mut packed, &value).unwrap();
@@ -698,7 +731,7 @@ mod tests {
         assert!(parsed.node_state);
         assert_eq!(parsed.transfer_limit, 10240);
         assert_eq!(parsed.sync_limit, 10240);
-        assert_eq!(parsed.stamp_cost, 16);
+        assert_eq!(parsed.stamp_cost, 16.0);
     }
 
     #[test]
@@ -716,38 +749,40 @@ mod tests {
             true,
             PROPAGATION_LIMIT as u64,
             SYNC_LIMIT as u64,
-            20,
-            3,
-            18,
+            20.0,
+            3.0,
+            18.0,
         );
         let packed = get_propagation_node_app_data(&data);
-        assert_eq!(pn_stamp_cost_from_app_data(&packed), Some(20));
+        assert_eq!(pn_stamp_cost_from_app_data(&packed), Some(20.0));
     }
 
     #[test]
     fn test_delivery_announce_data_roundtrip() {
-        let packed = get_announce_app_data(Some("Alice"), Some(12));
+        let packed = get_announce_app_data(Some("Alice"), Some(12.0));
         let (name, cost) = parse_announce_app_data(&packed).unwrap();
         assert_eq!(name, Some("Alice".to_string()));
-        assert_eq!(cost, Some(12));
+        assert_eq!(cost, Some(12.0));
     }
 
     #[test]
-    fn test_delivery_announce_data_matches_python_101_bytes() {
-        // Python 1.0.1 oracle: msgpack([b"Test", 16, [SF_COMPRESSION]]) — LXMRouter.py:999-1001.
+    fn test_delivery_announce_data_matches_python_132_bytes() {
         assert_eq!(
-            hex::encode(get_announce_app_data(Some("Test"), Some(16))),
-            "93c40454657374109100"
+            hex::encode(get_announce_app_data(Some("Test"), Some(16.0))),
+            "94c40454657374109100cb4030000000000000"
         );
-        assert_eq!(hex::encode(get_announce_app_data(None, None)), "93c0c09100");
+        assert_eq!(
+            hex::encode(get_announce_app_data(None, None)),
+            "94c0c09100c0"
+        );
     }
 
     #[test]
     fn test_delivery_announce_data_no_name() {
-        let packed = get_announce_app_data(None, Some(8));
+        let packed = get_announce_app_data(None, Some(8.0));
         let (name, cost) = parse_announce_app_data(&packed).unwrap();
         assert!(name.is_none());
-        assert_eq!(cost, Some(8));
+        assert_eq!(cost, Some(8.0));
     }
 
     #[test]
@@ -768,7 +803,7 @@ mod tests {
 
     #[test]
     fn test_delivery_announce_data_cost_zero_treated_as_none() {
-        let packed = get_announce_app_data(Some("Test"), Some(0));
+        let packed = get_announce_app_data(Some("Test"), Some(0.0));
         let (name, cost) = parse_announce_app_data(&packed).unwrap();
         assert_eq!(name, Some("Test".to_string()));
         assert!(cost.is_none());
@@ -776,19 +811,19 @@ mod tests {
 
     #[test]
     fn test_display_name_from_app_data() {
-        let packed = get_announce_app_data(Some("Alice"), Some(12));
+        let packed = get_announce_app_data(Some("Alice"), Some(12.0));
         assert_eq!(
             display_name_from_app_data(&packed),
             Some("Alice".to_string())
         );
 
-        let packed = get_announce_app_data(None, Some(12));
+        let packed = get_announce_app_data(None, Some(12.0));
         assert_eq!(display_name_from_app_data(&packed), None);
     }
 
     #[test]
     fn test_display_name_from_app_data_strips_null_bytes_and_whitespace() {
-        let packed = get_announce_app_data(Some(" \0Alice\0 "), Some(12));
+        let packed = get_announce_app_data(Some(" \0Alice\0 "), Some(12.0));
         assert_eq!(
             display_name_from_app_data(&packed),
             Some("Alice".to_string())
@@ -797,8 +832,8 @@ mod tests {
 
     #[test]
     fn test_stamp_cost_from_app_data() {
-        let packed = get_announce_app_data(Some("Alice"), Some(12));
-        assert_eq!(stamp_cost_from_app_data(&packed), Some(12));
+        let packed = get_announce_app_data(Some("Alice"), Some(12.0));
+        assert_eq!(stamp_cost_from_app_data(&packed), Some(12.0));
 
         let packed = get_announce_app_data(Some("Alice"), None);
         assert_eq!(stamp_cost_from_app_data(&packed), None);
@@ -876,8 +911,8 @@ mod tests {
         );
         assert!(compression_support_from_app_data(&[0xc1]));
 
-        // Our own 1.0.1 emission round-trips as explicitly supported.
-        let own = get_announce_app_data(Some("Alice"), Some(12));
+        // Our own 1.3.2 emission round-trips as explicitly supported.
+        let own = get_announce_app_data(Some("Alice"), Some(12.0));
         assert_eq!(
             compression_support_state_from_app_data(&own),
             CompressionSupport::Supported
@@ -890,9 +925,9 @@ mod tests {
             true,
             PROPAGATION_LIMIT as u64,
             SYNC_LIMIT as u64,
-            20,
-            3,
-            18,
+            20.0,
+            3.0,
+            18.0,
         );
         data.metadata
             .insert(crate::constants::PN_META_NAME, b"HubNode".to_vec());
@@ -902,7 +937,7 @@ mod tests {
 
     #[test]
     fn test_pn_node_state_false() {
-        let data = PropagationNodeAnnounceData::new(false, 256, 10240, 16, 3, 18);
+        let data = PropagationNodeAnnounceData::new(false, 256, 10240, 16.0, 3.0, 18.0);
         let packed = get_propagation_node_app_data(&data);
         let parsed = parse_pn_announce_data(&packed).unwrap();
         assert!(!parsed.node_state);
@@ -910,10 +945,10 @@ mod tests {
 
     #[test]
     fn test_pn_empty_metadata() {
-        let data = PropagationNodeAnnounceData::new(true, 256, 10240, 16, 3, 18);
+        let data = PropagationNodeAnnounceData::new(true, 256, 10240, 16.0, 3.0, 18.0);
         let packed = get_propagation_node_app_data(&data);
         let parsed = parse_pn_announce_data(&packed).unwrap();
-        assert!(parsed.metadata.is_empty());
+        assert_eq!(parsed.metadata.len(), 2);
     }
 
     #[test]
@@ -1005,7 +1040,7 @@ mod tests {
     fn test_offer_request_handler_success() {
         let local_identity = [0xAA; 16];
         let peer_hash = [0xCC; 16];
-        let cost = 8;
+        let cost = 8.0;
         let handler = PropagationRequestHandler::new(local_identity);
         let mut node = crate::propagation_node::PropagationNode::new(
             crate::propagation_node::PropagationNodeConfig {

@@ -32,8 +32,8 @@ The minimal configuration is `{}`.
 | `display_name` | string | `Anonymous Peer` | Display name announced by the delivery peer. |
 | `announce_at_start` | boolean | `false` | Announce the delivery destination during startup. |
 | `announce_interval` | integer or null | `null` | Periodic announce interval in minutes; `null` disables periodic announces. |
-| `stamp_cost` | integer or null | `null` | Optional inbound delivery stamp cost, `0..=255`. |
-| `delivery_transfer_max_accepted_size` | number | `1000.0` | Maximum accepted delivery transfer size in KiB; values below `0.38` normalize to `0.38`. |
+| `stamp_cost` | number or null | `12.0` | Inbound delivery cost. Numeric values are raised to at least 1 and must be below 100. Use null to disable. |
+| `delivery_transfer_max_accepted_size` | number | `1.0` | Maximum accepted delivery transfer size in decimal kB; values below `0.38` normalize to `0.38`. |
 | `on_inbound` | string or null | `null` | Command executed for each durably stored inbound message. |
 
 ## `propagation`
@@ -51,16 +51,16 @@ The minimal configuration is `{}`.
 | `max_peers` | integer | `20` | Maximum number of propagation peers. |
 | `from_static_only` | boolean | `false` | Accept propagation traffic only from configured static peers. |
 | `message_storage_limit` | number | `500.0` | Message storage limit in decimal MB; values below `0.005` normalize to `0.005`. |
-| `propagation_message_max_accepted_size` | number | `256.0` | Maximum accepted propagation transfer in KiB; minimum `0.38`. |
-| `propagation_sync_max_accepted_size` | number | `10240.0` | Maximum accepted propagation sync in KiB; minimum `0.38`. |
-| `propagation_stamp_cost_target` | integer | `16` | Target propagation stamp cost, `0..=255`. |
-| `propagation_stamp_cost_flexibility` | integer | `3` | Accepted cost flexibility, `0..=255`. |
-| `peering_cost` | integer | `18` | Local peering cost, `0..=255`. |
-| `remote_peering_cost_max` | integer | `26` | Maximum accepted remote peering cost, `0..=255`. |
+| `propagation_message_max_accepted_size` | number | `256.0` | Maximum accepted propagation transfer in decimal kB; minimum `0.38`. |
+| `propagation_sync_max_accepted_size` | number | `10240.0` | Maximum accepted propagation sync in decimal kB; minimum `0.38`. |
+| `propagation_stamp_cost_target` | number | `22.5` | Target propagation stamp cost, minimum 13. |
+| `propagation_stamp_cost_flexibility` | number | `3` | Accepted cost flexibility, minimum 0. |
+| `peering_cost` | number | `23.2` | Local peering cost, minimum 0. |
+| `remote_peering_cost_max` | number | `31.5` | Maximum accepted remote peering cost, minimum 0. |
 | `control_allowed` | sequence of strings | `[]` | Allowed control identity hashes; each is exactly 32 hexadecimal characters. |
 | `static_peers` | sequence of strings | `[]` | Static propagation peer hashes; each is exactly 32 hexadecimal characters. |
 | `prioritise_destinations` | sequence of strings | `[]` | Prioritised LXMF destination hashes; each is exactly 32 hexadecimal characters. |
-| `enforce_stamps` | boolean | `false` | Enforce stamp requirements on propagation traffic. |
+| `enforce_stamps` | boolean | `false` | Reject messages without a valid delivery stamp or ticket. PN stamps are checked separately. |
 
 Hash lists reject duplicate entries.
 

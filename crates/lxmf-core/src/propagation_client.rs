@@ -455,6 +455,8 @@ mod tests {
             "lxmf.propagation",
             server_identity.get_signing_key(),
         );
+        let (batch_tx, mut batch_rx) = mpsc::channel(1);
+        manager.set_resource_completed_channel(batch_tx);
         let link_identities = manager.link_identities_handle();
         let server_identity_hash = server_identity.hash;
         let handler_node = node.clone();
@@ -505,21 +507,31 @@ mod tests {
         assert!(download.available_messages.is_empty());
 
         let sync_identity = Identity::new();
-        let mut sync_node = crate::propagation_node::PropagationNode::new(
-            crate::propagation_node::PropagationNodeConfig::default(),
-            sync_identity.hash,
-        );
-        let mut offer = sync_node.prepare_sync_offer(server_hash);
+        let entries = vec![vec![0x11; 160], vec![0x22; 180]];
+        let offered: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    rns_crypto::sha::full_hash(&entry[..entry.len() - 32]),
+                    entry.clone(),
+                )
+            })
+            .collect();
         let mut peer = crate::peer::LxmPeer::new(server_hash);
         assert!(peer.generate_peering_key(&server_identity.hash, &sync_identity.hash));
-        offer.peering_key = peer
+        let peering_key = peer
             .peering_key
             .as_ref()
             .map(|(key, _)| key.to_vec())
             .unwrap();
         let offer_data = crate::encode_value(&rmpv::Value::Array(vec![
-            rmpv::Value::Binary(offer.peering_key),
-            rmpv::Value::Array(Vec::new()),
+            rmpv::Value::Binary(peering_key),
+            rmpv::Value::Array(
+                offered
+                    .iter()
+                    .map(|(id, _)| rmpv::Value::Binary(id.to_vec()))
+                    .collect(),
+            ),
         ]));
         assert!(
             crate::propagation_sync::propagation_sync_workflow(
@@ -529,11 +541,17 @@ mod tests {
                 sync_identity.get_public_key(),
                 sync_identity.get_signing_key().unwrap(),
                 offer_data,
-                Vec::new(),
+                offered,
             )
             .await
         );
 
+        let (batch, _) = tokio::time::timeout(Duration::from_secs(5), batch_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, received) = crate::message::LxMessage::unpack_propagation_wrapper(&batch).unwrap();
+        assert_eq!(received, entries);
         manager_task.abort();
         client_shutdown.trigger();
         server_shutdown.trigger();

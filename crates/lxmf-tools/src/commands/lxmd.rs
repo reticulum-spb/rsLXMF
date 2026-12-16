@@ -631,13 +631,12 @@ impl LxmdRunner {
             let pn_config = PropagationNodeConfig {
                 max_storage: config
                     .message_storage_limit
-                    .unwrap_or(config.propagation_limit_kb * 1024),
-                max_message_size: config.propagation_limit_kb * 1024,
+                    .unwrap_or(config.propagation_limit_kb.saturating_mul(1000)),
+                max_message_size: config.propagation_limit_kb.saturating_mul(1000),
                 max_message_age: lxmf_core::constants::MESSAGE_EXPIRY,
-                min_stamp_cost: config
-                    .propagation_stamp_cost
-                    .saturating_sub(config.propagation_stamp_flex),
-                ..Default::default()
+                peering_cost: config.peering_cost,
+                min_stamp_cost: (config.propagation_stamp_cost - config.propagation_stamp_flex)
+                    .max(0.0),
             };
             let mut propagation_node = PropagationNode::with_shared_storage_backend(
                 pn_config,
@@ -680,6 +679,21 @@ impl LxmdRunner {
                 rns_crypto::sha::truncated_hash(lxmf_core::constants::MESSAGE_GET_PATH.as_bytes());
             let link_identities = prop_link_mgr.link_identities_handle();
             let local_identity_hash = identity.hash;
+            let mut handler =
+                lxmf_core::handlers::PropagationRequestHandler::new(local_identity_hash);
+            handler.from_static_only = config.from_static_only;
+            handler.static_peers = config
+                .static_peers
+                .iter()
+                .filter_map(|s| parse_destination_hash(s).ok())
+                .collect();
+            if config.auth_required {
+                handler.allowed_clients = Some(
+                    load_hash_list(&config_dir.join("allowed"))
+                        .into_iter()
+                        .collect(),
+                );
+            }
             prop_link_mgr.set_request_handler(move |link_id, path_hash, data| {
                 let remote_identity_hash = link_identities
                     .lock()
@@ -694,12 +708,14 @@ impl LxmdRunner {
                         )
                     })
                     .unwrap_or([0; 16]);
-                let handler =
-                    lxmf_core::handlers::PropagationRequestHandler::new(local_identity_hash);
+
                 if path_hash == offer_path_hash {
                     tracing::info!("propagation: handling offer request");
                     let mut node = pn_for_handler.lock().ok()?;
-                    Some(handler.handle_offer_request(remote_identity_ref, &data, &mut node))
+                    let response =
+                        handler.handle_offer_request(remote_identity_ref, &data, &mut node);
+                    node.record_offer_result(link_id, remote_identity_hash, &response);
+                    Some(response)
                 } else if path_hash == get_path_hash {
                     tracing::info!("propagation: handling get request");
                     let action = {
@@ -937,6 +953,7 @@ impl LxmdRunner {
                 Some(runner.identity.get_public_key()),
                 runner.identity.get_signing_key(),
             );
+            client.set_delivery_limit(runner.config.delivery_transfer_max_accepted_size as f64);
             if let Some(runtime) = runner.runtime.clone() {
                 client.set_runtime(runtime);
             }
@@ -1161,6 +1178,9 @@ impl LxmdRunner {
                 }
                 ControlCommand::Unpeer(peer_hash) => {
                     self.router.unpeer(&peer_hash);
+                    if let Some(sync) = self.propagation_sync.as_mut() {
+                        sync.remove_peer(&peer_hash);
+                    }
                     if let Err(error) = self.router.checkpoint_peers() {
                         tracing::warn!(%error, "failed to persist peer removal");
                     }
@@ -1702,6 +1722,8 @@ impl LxmdRunner {
                             stamp_cost = cost,
                             "learned delivery stamp cost from announce"
                         );
+                    } else {
+                        self.router.remove_stamp_cost(&event.destination_hash);
                     }
                 }
                 let triggered = self
@@ -1718,8 +1740,22 @@ impl LxmdRunner {
                 && let Some(ref data) = event.app_data
                 && let Some(pn) = lxmf_core::handlers::parse_pn_announce_data(data)
             {
+                if let Some(sync) = self.propagation_sync.as_mut()
+                    && event.destination_hash != self.propagation_dest_hash
+                {
+                    if self.router.update_peer_announce(
+                        event.destination_hash,
+                        &pn,
+                        event.hops,
+                        event.is_path_response,
+                    ) {
+                        sync.update_peer(event.destination_hash, &pn);
+                    } else if !self.router.has_peer(&event.destination_hash) {
+                        sync.remove_peer(&event.destination_hash);
+                    }
+                }
                 self.router
-                    .set_stamp_cost(event.destination_hash, pn.stamp_cost);
+                    .set_stamp_cost(event.destination_hash, pn.stamp_cost.clamp(0.0, 100.0));
                 tracing::debug!(
                     dest = %dest_hex,
                     stamp_cost = pn.stamp_cost,
@@ -1799,7 +1835,7 @@ impl LxmdRunner {
                 len = data.len(),
                 "received propagation packet via link"
             );
-            self.handle_propagation_transfer_data(&data);
+            self.handle_propagation_transfer_data(&data, None);
         }
 
         while let Ok((data, link_id)) = self.prop_resource_rx.try_recv() {
@@ -1808,7 +1844,7 @@ impl LxmdRunner {
                 len = data.len(),
                 "propagation resource transfer completed"
             );
-            self.handle_propagation_transfer_data(&data);
+            self.handle_propagation_transfer_data(&data, Some(link_id));
         }
     }
 
@@ -1817,36 +1853,23 @@ impl LxmdRunner {
             return;
         }
 
-        // LxMessage::unpack expects [dest_hash][lxm_data]; prepend if the
-        // sender omitted it.
-        let unpack_data = if data.len() >= 16 && data[..16] == self.lxmf_dest_hash {
-            data.to_vec()
-        } else {
-            let mut full = self.lxmf_dest_hash.to_vec();
-            full.extend_from_slice(data);
-            full
-        };
-
-        match LxMessage::unpack(&unpack_data) {
+        if data.len()
+            > self
+                .config
+                .delivery_transfer_max_accepted_size
+                .saturating_mul(1000)
+        {
+            return;
+        }
+        match LxMessage::unpack(data) {
             Ok(mut msg) => {
+                msg.method = DeliveryMethod::Direct;
                 tracing::info!(
                     from = %hex::encode(msg.source_hash),
                     title = %msg.title,
                     len = msg.content.len(),
                     "inbound LXMF message via link"
                 );
-                msg.source_blackholed = self.source_blackholed(&msg.source_hash);
-                if msg.source_blackholed {
-                    // LXMRouter.py:1739-1741.
-                    tracing::debug!(
-                        from = %hex::encode(msg.source_hash),
-                        "Dropping LXM from blackholed identity"
-                    );
-                    return;
-                }
-                if self.should_reject_for_stamp(&msg) {
-                    return;
-                }
                 self.handle_inbound_message(msg);
             }
             Err(e) => {
@@ -1855,39 +1878,44 @@ impl LxmdRunner {
         }
     }
 
-    fn handle_propagation_transfer_data(&mut self, data: &[u8]) {
+    fn handle_propagation_transfer_data(&mut self, data: &[u8], resource_link: Option<[u8; 16]>) {
         let Some(ref pn) = self.propagation_node else {
             tracing::debug!("received propagation data but node storage is disabled");
             return;
         };
 
-        // Bounded against the configured propagation limit: rejects wrappers
-        // stuffed with junk entries before any per-entry workblock is built.
-        let max_transfer_bytes = self.config.propagation_limit_kb.saturating_mul(1024);
-        let (_remote_timebase, entries) =
-            match LxMessage::unpack_propagation_wrapper_bounded(data, max_transfer_bytes) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    tracing::warn!("failed to unpack propagation wrapper: {e}");
-                    return;
-                }
-            };
-
-        let min_cost = self
-            .config
-            .propagation_stamp_cost
-            .saturating_sub(self.config.propagation_stamp_flex);
+        let limit = if resource_link.is_some() {
+            self.config.sync_limit_kb
+        } else {
+            self.config.propagation_limit_kb
+        };
+        if data.len() > limit.saturating_mul(1000) {
+            return;
+        }
+        let Ok((_, entries)) = LxMessage::unpack_propagation_wrapper(data) else {
+            return;
+        };
+        let mut local = Vec::new();
+        let min_cost =
+            (self.config.propagation_stamp_cost - self.config.propagation_stamp_flex).max(0.0);
         let mut accepted = 0usize;
         let mut rejected = 0usize;
 
         if let Ok(mut node) = pn.lock() {
+            let peer = resource_link.and_then(|id| node.take_validated_peer(&id));
+            if resource_link.is_some() && entries.len() > 1 && peer.is_none() {
+                tracing::warn!("multi-entry propagation resource without verified offer");
+                return;
+            }
             for entry in entries {
                 match lxmf_core::stamper::validate_pn_stamp(&entry, min_cost) {
                     Some((_transient_id, lxmf_data, stamp_value, stamp_data)) => {
-                        if node.accept_stamped_propagated_blob(
+                        if lxmf_data.starts_with(&self.lxmf_dest_hash) {
+                            local.push(lxmf_data);
+                        } else if node.accept_stamped_propagated_blob(
                             &lxmf_data,
                             &stamp_data,
-                            stamp_value as u8,
+                            stamp_value,
                         ) {
                             accepted += 1;
                         }
@@ -1895,6 +1923,14 @@ impl LxmdRunner {
                     None => rejected += 1,
                 }
             }
+            if rejected > 0
+                && let Some(peer) = peer
+            {
+                node.throttle_invalid_stamp(peer);
+            }
+        }
+        for data in local {
+            self.handle_propagation_downloaded_data(&data);
         }
 
         tracing::info!(accepted, rejected, "processed inbound propagation transfer");
@@ -1905,18 +1941,18 @@ impl LxmdRunner {
             return;
         }
 
-        let unpack_data = if data[..16] == self.lxmf_dest_hash {
-            match self.decrypt_inbound(&data[16..]) {
-                Some(plaintext) => {
-                    let mut full = self.lxmf_dest_hash.to_vec();
-                    full.extend_from_slice(&plaintext);
-                    full
-                }
-                None => data.to_vec(),
-            }
-        } else {
-            data.to_vec()
+        if data[..16] != self.lxmf_dest_hash {
+            return;
+        }
+        let Some(plaintext) = self.decrypt_inbound(&data[16..]) else {
+            return;
         };
+        let tid = rns_crypto::sha::full_hash(data);
+        if let Err(error) = self.router.mark_locally_delivered(tid) {
+            tracing::warn!(%error,"failed to persist received propagation ID");
+        }
+        let mut unpack_data = self.lxmf_dest_hash.to_vec();
+        unpack_data.extend_from_slice(&plaintext);
 
         match LxMessage::unpack(&unpack_data) {
             Ok(mut msg) => {
@@ -1927,19 +1963,6 @@ impl LxmdRunner {
                     len = msg.content.len(),
                     "propagation: downloaded message"
                 );
-                msg.source_blackholed = self.source_blackholed(&msg.source_hash);
-                if msg.source_blackholed {
-                    // LXMRouter.py:1739-1741.
-                    tracing::debug!(
-                        from = %hex::encode(msg.source_hash),
-                        "Dropping LXM from blackholed identity"
-                    );
-                    return;
-                }
-                // LXMRouter.py:1773-1775: enforcement covers propagated deliveries too.
-                if self.should_reject_for_stamp(&msg) {
-                    return;
-                }
                 self.handle_inbound_message(msg);
             }
             Err(e) => {
@@ -1970,51 +1993,28 @@ impl LxmdRunner {
             }
         };
 
-        // Python strips the dest hash for opportunistic delivery; direct delivery
-        // keeps it. Re-prepend if missing so LxMessage::unpack always sees the
-        // [dest_hash][lxm_data] layout.
-        let unpack_data = if plaintext.len() >= 16 && plaintext[..16] == self.lxmf_dest_hash {
-            plaintext.clone()
-        } else {
-            let mut data = self.lxmf_dest_hash.to_vec();
-            data.extend_from_slice(&plaintext);
-            data
-        };
+        // The RNS proof acknowledges decryption, before LXMF policy checks.
+        if let Some(proof_raw) = self.create_delivery_proof(raw) {
+            let trunc = rns_wire::hash::truncated_packet_hash(raw, header.flags.header_type);
+            let _ = self.transport_tx.try_send(TransportMessage::Outbound(
+                rns_transport::messages::OutboundRequest {
+                    raw: Bytes::from(proof_raw),
+                    destination_hash: trunc,
+                },
+            ));
+        }
 
+        let mut unpack_data = self.lxmf_dest_hash.to_vec();
+        unpack_data.extend_from_slice(&plaintext);
         match LxMessage::unpack(&unpack_data) {
             Ok(mut msg) => {
+                msg.method = DeliveryMethod::Opportunistic;
                 tracing::info!(
                     from = %hex::encode(msg.source_hash),
                     title = %msg.title,
                     len = msg.content.len(),
                     "inbound LXMF message received"
                 );
-
-                msg.source_blackholed = self.source_blackholed(&msg.source_hash);
-                if msg.source_blackholed {
-                    // LXMRouter.py:1739-1741.
-                    tracing::debug!(
-                        from = %hex::encode(msg.source_hash),
-                        "Dropping LXM from blackholed identity"
-                    );
-                    return;
-                }
-
-                // Reject on stamp failure BEFORE sending the delivery proof.
-                if self.should_reject_for_stamp(&msg) {
-                    return;
-                }
-
-                if let Some(proof_raw) = self.create_delivery_proof(raw) {
-                    let trunc =
-                        rns_wire::hash::truncated_packet_hash(raw, header.flags.header_type);
-                    let _ = self.transport_tx.try_send(TransportMessage::Outbound(
-                        rns_transport::messages::OutboundRequest {
-                            raw: Bytes::from(proof_raw),
-                            destination_hash: trunc,
-                        },
-                    ));
-                }
 
                 self.handle_inbound_message(msg);
             }
@@ -2030,7 +2030,7 @@ impl LxmdRunner {
             return false;
         }
         let required_cost = match self.config.stamp_cost {
-            Some(c) if c > 0 => c,
+            Some(c) if c > 0.0 => c,
             _ => return false,
         };
         let stamp = match msg.stamp.as_deref() {
@@ -2071,17 +2071,33 @@ impl LxmdRunner {
     }
 
     /// Store a received message in SQLite and invoke `on_inbound` with JSON.
-    fn handle_inbound_message(&mut self, msg: LxMessage) {
-        // Also deposit into the propagation store (if enabled) so peers can
-        // download it via offer/get sync.
-        if let Some(ref pn) = self.propagation_node
-            && let Ok(mut node) = pn.lock()
-            && node.accept_message(&msg)
+    fn handle_inbound_message(&mut self, mut msg: LxMessage) {
+        if msg.destination_hash != self.lxmf_dest_hash
+            || self.source_blackholed(&msg.source_hash)
+            || self.router.is_ignored(&msg.source_hash)
         {
-            tracing::info!(
-                from = %hex::encode(msg.source_hash),
-                "propagation: message accepted into store"
-            );
+            return;
+        }
+        if let Some(public) = self.lookup_identity_hex(&hex::encode(msg.source_hash))
+            && let Ok(identity) = Identity::from_public_key(&public)
+            && Destination::hash_from_name_and_identity(DELIVERY_APP_NAME, Some(&identity.hash))
+                == msg.source_hash
+            && let Ok(key) =
+                rns_crypto::ed25519::Ed25519PublicKey::from_bytes(public[32..].try_into().unwrap())
+            && msg.verify(&key)
+            && let Some(encoded) = msg.get_field(lxmf_core::constants::FIELD_TICKET)
+            && msg
+                .msgpack_field_ids
+                .contains(&lxmf_core::constants::FIELD_TICKET)
+            && let Ok(rmpv::Value::Array(fields)) =
+                rmpv::decode::read_value(&mut encoded.as_slice())
+            && let [expires, rmpv::Value::Binary(token)] = fields.as_slice()
+            && let (Some(expires), Ok(token)) = (expires.as_f64(), token.as_slice().try_into())
+        {
+            self.router.remember_ticket(msg.source_hash, token, expires);
+        }
+        if self.should_reject_for_stamp(&msg) {
+            return;
         }
 
         let packed = match msg.pack() {
@@ -2095,6 +2111,9 @@ impl LxmdRunner {
             .message_id
             .or(msg.hash)
             .unwrap_or_else(|| rns_crypto::sha::sha256(&packed));
+        if self.router.contains_inbound_message(&message_id) {
+            return;
+        }
         if let Err(error) = self.router.store_inbound_message(message_id, &packed) {
             tracing::error!(%error, "failed to persist inbound message");
             return;
@@ -2118,6 +2137,7 @@ impl LxmdRunner {
                 "version": 1,
                 "message_id": hex::encode(message_id),
                 "source_hash": hex::encode(msg.source_hash),
+                "signature_validated": msg.signature_validated,
                 "destination_hash": hex::encode(msg.destination_hash),
                 "timestamp": msg.timestamp,
                 "title": msg.title,
@@ -2234,7 +2254,7 @@ impl LxmdRunner {
 
             if message.stamp.is_none()
                 && let Some(cost) = self.router.get_stamp_cost(&message.destination_hash)
-                && cost > 0
+                && cost > 0.0
             {
                 tracing::info!(
                     dest = %hex::encode(message.destination_hash),
@@ -2242,8 +2262,14 @@ impl LxmdRunner {
                     "generating stamp"
                 );
                 message.stamp_cost = Some(cost);
-                message.get_stamp();
+                if message.get_stamp().is_none() {
+                    message.mark_failed();
+                    continue;
+                }
+                message.select_delivery_method();
             }
+            let is_opportunistic =
+                is_opportunistic && message.method == DeliveryMethod::Opportunistic;
 
             let dest_hex = hex::encode(dest_hash);
             if !is_opportunistic {
@@ -2568,7 +2594,7 @@ impl LxmdRunner {
         prop_hash: [u8; 16],
     ) -> Option<Vec<u8>> {
         let dest_hex = hex::encode(message.destination_hash);
-        let target_cost = self.router.get_stamp_cost(&prop_hash).unwrap_or(0);
+        let target_cost = self.router.get_stamp_cost(&prop_hash).unwrap_or(0.0);
         let (packed, _tid, stamp_value) = message
             .pack_propagated_encrypted_with_stamp(
                 |plaintext| {
@@ -3182,11 +3208,11 @@ pub(crate) async fn main() {
                 runner.drain_link_packets();
             }
             Some((data, _link_id)) = runner.prop_link_packet_rx.recv() => {
-                runner.handle_propagation_transfer_data(&data);
+                runner.handle_propagation_transfer_data(&data, None);
                 runner.drain_link_packets();
             }
-            Some((data, _link_id)) = runner.prop_resource_rx.recv() => {
-                runner.handle_propagation_transfer_data(&data);
+            Some((data, link_id)) = runner.prop_resource_rx.recv() => {
+                runner.handle_propagation_transfer_data(&data, Some(link_id));
                 runner.drain_link_packets();
             }
         }
@@ -3457,13 +3483,12 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<TransportMessage>(64);
         let config = DaemonConfig {
             enforce_stamps: true,
-            stamp_cost: Some(8),
+            stamp_cost: Some(8.0),
             ..Default::default()
         };
         let mut runner = LxmdRunner::new(config, &temp, tx, None).expect("runner");
 
-        let dest = [0xAB; 16];
-        assert_ne!(dest, runner.lxmf_dest_hash);
+        let dest = runner.lxmf_dest_hash;
         let mut msg = LxMessage::new(dest, [0xCD; 16], "t", "hello", DeliveryMethod::Propagated);
         msg.signature = Some([0u8; 64]);
         let data = msg.pack().expect("pack");
@@ -3471,7 +3496,9 @@ mod tests {
             .expect("unpack")
             .hash
             .expect("hash");
-        runner.handle_propagation_downloaded_data(&data);
+        let mut entry = dest.to_vec();
+        entry.extend(runner.identity.encrypt(&data[16..], None).unwrap());
+        runner.handle_propagation_downloaded_data(&entry);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
             !runner.router.contains_inbound_message(&hash),
@@ -3479,7 +3506,7 @@ mod tests {
         );
 
         runner.config.enforce_stamps = false;
-        runner.handle_propagation_downloaded_data(&data);
+        runner.handle_propagation_downloaded_data(&entry);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !runner.router.contains_inbound_message(&hash) && std::time::Instant::now() < deadline
         {
@@ -3489,6 +3516,34 @@ mod tests {
             runner.router.contains_inbound_message(&hash),
             "message must be stored once enforcement is off"
         );
+        // A ticket grants outbound work credit only after verifying the sender.
+        let sender = Identity::new();
+        let source =
+            Destination::hash_from_name_and_identity(DELIVERY_APP_NAME, Some(&sender.hash));
+        runner
+            .known_identities
+            .insert(hex::encode(source), sender.get_public_key());
+        let mut signed = LxMessage::new(dest, source, "", "ticket", DeliveryMethod::Direct);
+        let mut ticket = Vec::new();
+        rmpv::encode::write_value(
+            &mut ticket,
+            &rmpv::Value::Array(vec![
+                rmpv::Value::F64(now_f64() + 600.0),
+                rmpv::Value::Binary(vec![0x42; 16]),
+            ]),
+        )
+        .unwrap();
+        signed
+            .set_msgpack_field(lxmf_core::constants::FIELD_TICKET, ticket)
+            .unwrap();
+        signed.sign(&sender.get_signing_key().unwrap()).unwrap();
+        let mut wire = signed.pack().unwrap();
+        wire[32] ^= 1;
+        runner.handle_link_delivered_data(&wire);
+        assert!(runner.router.get_outbound_ticket(&source).is_none());
+        wire[32] ^= 1;
+        runner.handle_link_delivered_data(&wire);
+        assert_eq!(runner.router.get_outbound_ticket(&source), Some([0x42; 16]));
         let _ = std::fs::remove_dir_all(&temp);
     }
 

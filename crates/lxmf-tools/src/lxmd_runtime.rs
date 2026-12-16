@@ -138,7 +138,7 @@ pub fn format_local_peers(peers: &[LocalPeerView]) -> String {
     out
 }
 
-pub fn delivery_announce_app_data(display_name: Option<&str>, stamp_cost: Option<u8>) -> Vec<u8> {
+pub fn delivery_announce_app_data(display_name: Option<&str>, stamp_cost: Option<f64>) -> Vec<u8> {
     lxmf_core::handlers::get_announce_app_data(display_name, stamp_cost)
 }
 
@@ -381,28 +381,28 @@ mod tests {
 
     #[test]
     fn delivery_announce_app_data_matches_python_msgpack() {
-        // Python 1.0.1: msgpack([display_name, stamp_cost, [SF_COMPRESSION]])
-        // — LXMRouter.py:999-1001.
+        // Python LXMF 1.3.2, RNS.vendor.umsgpack.
         assert_eq!(
-            hex::encode(delivery_announce_app_data(Some("Test"), Some(16))),
-            "93c40454657374109100"
+            hex::encode(delivery_announce_app_data(Some("Test"), Some(16.0))),
+            "94c40454657374109100cb4030000000000000"
         );
         assert_eq!(
             hex::encode(delivery_announce_app_data(None, None)),
-            "93c0c09100"
+            "94c0c09100c0"
         );
     }
 
     #[test]
     fn propagation_announce_app_data_matches_python_msgpack() {
-        let mut data =
-            lxmf_core::handlers::PropagationNodeAnnounceData::new(true, 256, 10_240, 16, 3, 18);
+        let mut data = lxmf_core::handlers::PropagationNodeAnnounceData::new(
+            true, 256, 10_240, 16.0, 3.0, 18.0,
+        );
         data.timebase = 1_700_000_000;
         data.set_name("Node");
 
         assert_eq!(
             hex::encode(propagation_announce_app_data(&data)),
-            "97c2ce6553f100c3cd0100cd2800931003128101c4044e6f6465"
+            "98c2ce6553f100c3cd0100cd28009310031283ccfea76c786d642d727300a5312e332e3201c4044e6f646593cb4030000000000000cb4008000000000000cb4032000000000000"
         );
     }
 

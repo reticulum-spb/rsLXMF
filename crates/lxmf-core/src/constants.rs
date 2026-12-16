@@ -87,6 +87,7 @@ pub const COMMENT_FOR: u8 = 0x00;
 /// Bytes, full `LXMessage` hash.
 pub const CONTINUATION_OF: u8 = 0x00;
 
+pub const PN_META_IMPL_NAME: u8 = 0xfe;
 pub const PN_META_VERSION: u8 = 0x00;
 pub const PN_META_NAME: u8 = 0x01;
 pub const PN_META_SYNC_STRATUM: u8 = 0x02;
@@ -159,7 +160,7 @@ pub const TICKET_GRACE: u64 = 5 * 24 * 60 * 60;
 pub const TICKET_RENEW: u64 = 14 * 24 * 60 * 60;
 pub const TICKET_INTERVAL: u64 = 24 * 60 * 60;
 /// Sentinel cost value that always exceeds the maximum PoW cost.
-pub const COST_TICKET: u16 = 0x100;
+pub const COST_TICKET: f64 = 256.0;
 
 pub const MAX_DELIVERY_ATTEMPTS: u32 = 5;
 /// Interval between router job ticks (seconds).
@@ -168,7 +169,7 @@ pub const DELIVERY_RETRY_WAIT: u64 = 10;
 pub const PATH_REQUEST_WAIT: u64 = 7;
 pub const MAX_PATHLESS_TRIES: u32 = 1;
 /// Maximum link inactivity before teardown (seconds).
-pub const LINK_MAX_INACTIVITY: u64 = 10 * 60;
+pub const LINK_MAX_INACTIVITY: u64 = 20 * 60;
 /// Maximum propagation link inactivity (seconds).
 pub const P_LINK_MAX_INACTIVITY: u64 = 3 * 60;
 pub const MESSAGE_EXPIRY: u64 = 30 * 24 * 60 * 60;
@@ -179,13 +180,13 @@ pub const PROPAGATION_LIMIT: usize = 256;
 pub const DELIVERY_LIMIT: usize = 1000;
 /// PROPAGATION_LIMIT * 40, in KB.
 pub const SYNC_LIMIT: usize = 10240;
-pub const PROPAGATION_COST_MIN: u8 = 13;
-pub const PROPAGATION_COST: u8 = 16;
-pub const PROPAGATION_COST_FLEX: u8 = 3;
-pub const PEERING_COST: u8 = 18;
-pub const MAX_PEERING_COST: u8 = 26;
+pub const PROPAGATION_COST_MIN: f64 = 13.0;
+pub const PROPAGATION_COST: f64 = 22.5;
+pub const PROPAGATION_COST_FLEX: f64 = 3.0;
+pub const PEERING_COST: f64 = 23.2;
+pub const MAX_PEERING_COST: f64 = 31.5;
 pub const MAX_PEERS: usize = 20;
-pub const PN_STAMP_THROTTLE: u64 = 180;
+pub const PN_STAMP_THROTTLE: u64 = 300;
 
 pub const AUTOPEER: bool = true;
 pub const AUTOPEER_MAXDEPTH: usize = 4;
@@ -249,11 +250,14 @@ pub enum SyncStrategy {
 }
 
 /// Default expand rounds for message stamps. Matches Python WORKBLOCK_EXPAND_ROUNDS.
-pub const STAMP_WORKBLOCK_EXPAND_ROUNDS: usize = 3000;
+pub const STAMP_WORKBLOCK_EXPAND_ROUNDS: usize = 0;
+pub const STAMP_WORKBLOCK_EXPAND_ROUNDS_LEGACY: usize = 3000;
 /// Expand rounds for propagation node stamps. Matches Python WORKBLOCK_EXPAND_ROUNDS_PN.
-pub const STAMP_WORKBLOCK_EXPAND_ROUNDS_PN: usize = 1000;
+pub const STAMP_WORKBLOCK_EXPAND_ROUNDS_PN: usize = 0;
+pub const STAMP_WORKBLOCK_EXPAND_ROUNDS_PN_LEGACY: usize = 1000;
 /// Expand rounds for peering key generation. Matches Python WORKBLOCK_EXPAND_ROUNDS_PEERING.
-pub const STAMP_WORKBLOCK_EXPAND_ROUNDS_PEERING: usize = 25;
+pub const STAMP_WORKBLOCK_EXPAND_ROUNDS_PEERING: usize = 0;
+pub const STAMP_WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY: usize = 25;
 /// SHA-256 output length.
 pub const STAMP_SIZE: usize = 32;
 /// Minimum batch size before using parallel validation pool.
@@ -321,7 +325,7 @@ mod tests {
         assert_eq!(TICKET_GRACE, 432_000);
         assert_eq!(TICKET_RENEW, 1_209_600);
         assert_eq!(TICKET_INTERVAL, 86_400);
-        assert_eq!(COST_TICKET, 256);
+        assert_eq!(COST_TICKET, 256.0);
     }
 
     #[test]
@@ -356,21 +360,21 @@ mod tests {
     #[test]
     fn test_router_constants_match_python() {
         assert_eq!(PROCESSING_INTERVAL, 4);
-        assert_eq!(LINK_MAX_INACTIVITY, 600);
+        assert_eq!(LINK_MAX_INACTIVITY, 1200);
         assert_eq!(P_LINK_MAX_INACTIVITY, 180);
         assert_eq!(NODE_ANNOUNCE_DELAY, 20);
         assert_eq!(SYNC_LIMIT, 10240);
-        assert_eq!(PROPAGATION_COST_MIN, 13);
-        assert_eq!(MAX_PEERING_COST, 26);
+        assert_eq!(PROPAGATION_COST_MIN, 13.0);
+        assert_eq!(MAX_PEERING_COST, 31.5);
         assert_eq!(AUTOPEER_MAXDEPTH, 4);
         assert_eq!(FASTEST_N_RANDOM_POOL, 2);
     }
 
     #[test]
     fn test_stamp_expand_rounds_match_python() {
-        assert_eq!(STAMP_WORKBLOCK_EXPAND_ROUNDS, 3000);
-        assert_eq!(STAMP_WORKBLOCK_EXPAND_ROUNDS_PN, 1000);
-        assert_eq!(STAMP_WORKBLOCK_EXPAND_ROUNDS_PEERING, 25);
+        assert_eq!(STAMP_WORKBLOCK_EXPAND_ROUNDS_LEGACY, 3000);
+        assert_eq!(STAMP_WORKBLOCK_EXPAND_ROUNDS_PN_LEGACY, 1000);
+        assert_eq!(STAMP_WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY, 25);
         assert_eq!(PN_VALIDATION_POOL_MIN_SIZE, 256);
     }
 

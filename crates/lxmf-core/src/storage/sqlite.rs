@@ -157,7 +157,7 @@ impl LxmfStorage for SqliteStorage {
                     metadata.message_hash.as_slice(),
                     metadata.destination_hash.as_slice(),
                     metadata.stored_at,
-                    i64::from(metadata.stamp_value),
+                    metadata.stamp_value,
                     message.payload,
                     usize_to_i64(metadata.payload_size)?,
                     i64::from(metadata.collected),
@@ -551,11 +551,23 @@ impl LxmfStorage for SqliteStorage {
     }
 
     fn upsert_ticket(&mut self, ticket: &crate::ticket::Ticket) -> Result<(), StorageError> {
-        self.connection.execute(
-            "INSERT INTO tickets(token, destination_hash, expires, used) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(token) DO UPDATE SET destination_hash=excluded.destination_hash, expires=excluded.expires, used=excluded.used",
-            params![ticket.token.as_slice(), ticket.destination_hash.as_slice(), ticket.expires, i64::from(ticket.used)],
-        ).map(|_| ()).map_err(database_error)
+        let tx = self.connection.transaction().map_err(database_error)?;
+        tx.execute(
+            "DELETE FROM tickets WHERE destination_hash=?1",
+            [ticket.destination_hash.as_slice()],
+        )
+        .map_err(database_error)?;
+        tx.execute(
+            "INSERT INTO tickets(token, destination_hash, expires, used) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                ticket.token.as_slice(),
+                ticket.destination_hash.as_slice(),
+                ticket.expires,
+                ticket.used
+            ],
+        )
+        .map_err(database_error)?;
+        tx.commit().map_err(database_error)
     }
     fn valid_ticket(
         &self,
@@ -563,7 +575,7 @@ impl LxmfStorage for SqliteStorage {
         now: f64,
     ) -> Result<Option<crate::ticket::Ticket>, StorageError> {
         self.connection.query_row(
-            "SELECT token, destination_hash, expires, used FROM tickets WHERE destination_hash=?1 AND used=0 AND expires>?2 ORDER BY expires LIMIT 1",
+            "SELECT token, destination_hash, expires, used FROM tickets WHERE destination_hash=?1 AND used=0 AND expires>?2 ORDER BY expires DESC LIMIT 1",
             params![destination_hash.as_slice(), now], |row| Ok(crate::ticket::Ticket { token: fixed_blob(row.get(0)?, 0)?, destination_hash: fixed_blob(row.get(1)?, 1)?, expires: row.get(2)?, used: row.get::<_, i64>(3)? != 0 })
         ).optional().map_err(database_error)
     }
@@ -587,7 +599,7 @@ impl LxmfStorage for SqliteStorage {
         self.connection.execute(
             "INSERT INTO stamp_costs(destination_hash, cost, recorded_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(destination_hash) DO UPDATE SET cost=excluded.cost, recorded_at=excluded.recorded_at",
-            params![entry.destination_hash.as_slice(), i64::from(entry.cost), entry.recorded_at],
+            params![entry.destination_hash.as_slice(), entry.cost, entry.recorded_at],
         ).map(|_| ()).map_err(database_error)
     }
     fn stamp_cost(
@@ -595,7 +607,7 @@ impl LxmfStorage for SqliteStorage {
         destination_hash: &[u8; 16],
     ) -> Result<Option<StoredStampCost>, StorageError> {
         self.connection.query_row("SELECT destination_hash, cost, recorded_at FROM stamp_costs WHERE destination_hash=?1", [destination_hash.as_slice()], |row| {
-            let cost = u8::try_from(row.get::<_, i64>(1)?).map_err(|error| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Integer, Box::new(error)))?;
+            let cost = row.get::<_, f64>(1)?;
             Ok(StoredStampCost { destination_hash: fixed_blob(row.get(0)?, 0)?, cost, recorded_at: row.get(2)? })
         }).optional().map_err(database_error)
     }
@@ -853,7 +865,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
                      message_hash     BLOB NOT NULL CHECK(length(message_hash) = 32),
                      destination_hash BLOB NOT NULL CHECK(length(destination_hash) = 16),
                      stored_at        INTEGER NOT NULL,
-                     stamp_value      INTEGER NOT NULL,
+                     stamp_value      REAL NOT NULL,
                      payload          BLOB NOT NULL,
                      payload_size     INTEGER NOT NULL,
                      collected       INTEGER NOT NULL DEFAULT 0,
@@ -907,7 +919,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
              CREATE INDEX tickets_destination_expiry ON tickets(destination_hash, expires);
              CREATE TABLE stamp_costs (
                  destination_hash BLOB PRIMARY KEY CHECK(length(destination_hash)=16),
-                 cost INTEGER NOT NULL, recorded_at REAL NOT NULL
+                 cost REAL NOT NULL, recorded_at REAL NOT NULL
              ) WITHOUT ROWID;
              INSERT INTO schema_meta(key, value) VALUES ('schema_version', '4')
              ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
@@ -960,13 +972,7 @@ fn metadata_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessageM
     let transient_id = fixed_blob::<32>(row.get(0)?, 0)?;
     let message_hash = fixed_blob::<32>(row.get(1)?, 1)?;
     let destination_hash = fixed_blob::<16>(row.get(2)?, 2)?;
-    let stamp_value = u16::try_from(row.get::<_, i64>(4)?).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            4,
-            rusqlite::types::Type::Integer,
-            Box::new(error),
-        )
-    })?;
+    let stamp_value = row.get::<_, f64>(4)?;
     let payload_size_value = row.get::<_, i64>(5)?;
     let payload_size = usize::try_from(payload_size_value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -1107,7 +1113,7 @@ mod tests {
                     [2; 32],
                     [3; 16],
                     10,
-                    4,
+                    4.0,
                     vec![5],
                     false,
                 ))
@@ -1202,7 +1208,7 @@ mod tests {
                     [0x22; 32],
                     [0x33; 16],
                     100,
-                    0,
+                    0.0,
                     vec![0x44; 64],
                     false,
                 ))
@@ -1265,7 +1271,7 @@ mod tests {
                     [n.wrapping_add(1); 32],
                     [n; 16],
                     i64::from(n),
-                    0,
+                    0.0,
                     vec![n; 4096],
                     false,
                 ))

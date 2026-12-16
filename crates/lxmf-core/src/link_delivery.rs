@@ -27,9 +27,9 @@ use crate::constants::DeliveryRepresentation;
 use crate::message::LxMessage;
 use crate::propagation::hex_encode;
 
-/// Upstream LXMF keeps reusable Direct links open for ten minutes of data
+/// Upstream LXMF keeps reusable Direct links open for twenty minutes of data
 /// inactivity before tearing them down (`LXMRouter.LINK_MAX_INACTIVITY`).
-const LINK_MAX_INACTIVITY: Duration = Duration::from_secs(600);
+const LINK_MAX_INACTIVITY: Duration = Duration::from_secs(crate::constants::LINK_MAX_INACTIVITY);
 const BACKCHANNEL_SEND_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKCHANNEL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(360);
 const DELIVERY_EVENT_QUEUE_CAPACITY: usize = 1024;

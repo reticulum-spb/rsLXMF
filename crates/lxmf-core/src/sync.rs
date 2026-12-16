@@ -139,7 +139,7 @@ impl OfferResponse {
         }
 
         if let Some(code) = value.as_u64() {
-            return match code as u8 {
+            return match code {
                 0xF0 => OfferResponse::ErrorNoIdentity,
                 0xF1 => OfferResponse::ErrorNoAccess,
                 0xF3 => OfferResponse::ErrorInvalidKey,
@@ -151,6 +151,12 @@ impl OfferResponse {
         }
 
         if let Some(arr) = value.as_array() {
+            if !arr
+                .iter()
+                .all(|v| matches!(v,rmpv::Value::Binary(b) if b.len()==32))
+            {
+                return OfferResponse::Unknown;
+            }
             let ids: Vec<Vec<u8>> = arr
                 .iter()
                 .filter_map(|v| v.as_slice().map(|s| s.to_vec()))
@@ -394,7 +400,7 @@ mod tests {
         let mut session = SyncSession::new(peer_hash);
 
         let mut store = PropagationStore::new();
-        store.insert(PropagationEntry::new(tid(0x01), [0; 32], [0; 16], 100, 0));
+        store.insert(PropagationEntry::new(tid(0x01), [0; 32], [0; 16], 100, 0.0));
 
         let offer = SyncOffer {
             peering_key: vec![0xFF; 32],

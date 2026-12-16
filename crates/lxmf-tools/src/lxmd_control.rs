@@ -235,15 +235,15 @@ pub fn encode_router_control_stats(
             ),
             (
                 Value::String("target_stamp_cost".into()),
-                option_u8(peer.stamp_cost),
+                option_f64(peer.stamp_cost),
             ),
             (
                 Value::String("stamp_cost_flexibility".into()),
-                option_u8(peer.stamp_cost_flexibility),
+                option_f64(peer.stamp_cost_flexibility),
             ),
             (
                 Value::String("peering_cost".into()),
-                Value::from(peer.peering_cost as u64),
+                Value::from(peer.peering_cost),
             ),
             (Value::String("peering_key".into()), peering_key_value),
             (
@@ -304,19 +304,19 @@ pub fn encode_router_control_stats(
         ),
         (
             Value::String("target_stamp_cost".into()),
-            Value::from(stats.stamp_cost as u64),
+            Value::from(stats.stamp_cost),
         ),
         (
             Value::String("stamp_cost_flexibility".into()),
-            Value::from(stats.stamp_flex as u64),
+            Value::from(stats.stamp_flex),
         ),
         (
             Value::String("peering_cost".into()),
-            Value::from(stats.peering_cost as u64),
+            Value::from(stats.peering_cost),
         ),
         (
             Value::String("max_peering_cost".into()),
-            Value::from(stats.max_peering_cost as u64),
+            Value::from(stats.max_peering_cost),
         ),
         (
             Value::String("autopeer_maxdepth".into()),
@@ -507,13 +507,13 @@ pub fn format_remote_status(
         ));
         out.push_str(&format!(
             "Required propagation stamp cost is {}, flexibility is {}\n",
-            map_u64(stats, "target_stamp_cost").unwrap_or(0),
-            map_u64(stats, "stamp_cost_flexibility").unwrap_or(0),
+            map_f64(stats, "target_stamp_cost").unwrap_or(0.0),
+            map_f64(stats, "stamp_cost_flexibility").unwrap_or(0.0),
         ));
         out.push_str(&format!(
             "Peering cost is {}, max remote peering cost is {}\n",
-            map_u64(stats, "peering_cost").unwrap_or(0),
-            map_u64(stats, "max_peering_cost").unwrap_or(0),
+            map_f64(stats, "peering_cost").unwrap_or(0.0),
+            map_f64(stats, "max_peering_cost").unwrap_or(0.0),
         ));
         out.push_str(&format!("Accepting propagated messages from {who}\n"));
         out.push_str(&format!(
@@ -840,10 +840,6 @@ fn format_python_float(value: f64) -> String {
         }
         out
     }
-}
-
-fn option_u8(value: Option<u8>) -> Value {
-    value.map(|v| Value::from(v as u64)).unwrap_or(Value::Nil)
 }
 
 fn option_f64(value: Option<f64>) -> Value {
